@@ -106,25 +106,22 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 LLM:  好的！如果明天天气好，我们可以一起去爬山~
 ```
 
-### 场景 2：用户补充内容（启用 cancel_on_new_message）
+### 场景 2：等待回复时继续补充（启用 cancel_on_new_message）
 
 ```
-用户: 如果明天不下雨
+A: 如果明天不下雨
       ↓ 判断：未完整，缓存
 
-用户: 我们去爬山吧
+A: 我们去爬山吧
       ↓ 判断：完整，发送给 LLM
       ⏳ LLM 正在思考中...
 
-用户: 顺便带上野餐垫
-      ↓ 检测到：用户在等待回复时又发消息
-      ❌ 取消 LLM 当前回复
-      ✅ 将新消息加入缓存，继续等待
+B: 顺便带上野餐垫
+      ↓ 检测到：同群普通消息在等待回复时到达
+      ❌ 截断旧 LLM 回复
+      ✅ 合并缓存内容与新消息，重新发送给 LLM
 
-用户: 和水果
-      ↓ 判断：完整，合并所有内容发送
-      
-LLM:  好的！明天天气好的话，我们去爬山，我会准备野餐垫和水果~
+LLM:  好的！明天天气好的话，我们去爬山，也可以带上野餐垫~
 ```
 
 ### 场景 3：超时处理
@@ -245,6 +242,8 @@ token = "{session_id}:{msg_id}:{seq}"
 
 当 `cancel_on_new_message=true` 且同 session 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；B 或后续请求的 token 不会误杀。
 
+在群聊中，`session_id` 通常对应整个群，因此普通群友的新消息会参与同一个防抖窗口：A 的回复还在生成时，A 继续补充或 B 插话，都会截断旧回复，并把已缓存内容与新消息合并后重新交给模型。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
+
 ### 关键时序
 
 ```
@@ -267,6 +266,7 @@ token = "{session_id}:{msg_id}:{seq}"
 - **`true`（默认）**：
   - 同 session 新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
   - 同 session 已有 pending LLM 请求时，将旧请求的 token 标记为 discard。
+  - 群聊里普通群友共享同一个 session 防抖窗口，跨用户插话会截断旧回复并合并上下文；白名单用户不会参与这套逻辑。
 - **`false`**：
   - 不取消前一个正在等待 session lock 的消息。
   - 不因为 pending LLM 强制合并后续消息。

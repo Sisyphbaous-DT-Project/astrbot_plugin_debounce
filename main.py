@@ -399,14 +399,16 @@ class DebouncePlugin(Star):
             del self.monitor_tasks[session_id]
             logger.debug(f"[Debounce] 新消息到达，取消监控任务: {session_id}")
 
-        # 如果之前的请求还在处理中，标记需要丢弃其响应（精确到具体 token）
+        # 普通消息按 session 级防抖：同一群内任意非白名单新消息都会截断旧回复，
+        # 但丢弃响应必须精确到旧请求 token，避免误杀后续请求。
         if session_id in self.pending_llm_request_tokens:
             old_token = self.pending_llm_request_tokens[session_id]
             if self.cancel_on_new_message:
                 self.discard_llm_request_tokens.add(old_token)
                 logger.debug(
                     f"[Debounce] 新消息到达，标记旧LLM请求需要丢弃: "
-                    f"session={session_id}, old_token={old_token}, new_msg_id={msg_id}"
+                    f"session={session_id}, old_token={old_token}, "
+                    f"new_msg_id={msg_id}, new_sender_id={event.get_sender_id()}"
                 )
             else:
                 logger.debug(
@@ -490,10 +492,12 @@ class DebouncePlugin(Star):
         threshold = self.config.get("send_threshold", 0.5)
         timeout_seconds = self.config.get("timeout_seconds", 30)
         
-        # 关键修复：如果该会话正在等待中，或者允许取消旧回复且有LLM正在处理，将新消息添加到buffer
-        # 这样可以确保连续多条消息都能正确合并
+        # 如果旧回复已被截断，它的文本会保留在 buffer 中，等待下一条普通消息合并后重新请求。
+        # 因此即使 pending token 已随旧响应清理，也要把已有 buffer 作为合并条件。
         should_merge = (session_id in self.waiting_sessions) or (
             self.cancel_on_new_message and session_id in self.pending_llm_sessions
+        ) or (
+            self.cancel_on_new_message and bool(buffer.messages)
         )
         
         if should_merge:
