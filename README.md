@@ -75,7 +75,7 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 | `timeout_seconds` | 整数 | `30` | 超时自动发送时间（秒），设为 0 禁用 |
 | `enabled` | 布尔 | `true` | 是否启用插件 |
 | `cancel_on_new_message` | 布尔 | `true` | LLM 回复前收到新消息时取消回复 |
-| `debug_mode` | 布尔 | `false` | 调试模式，输出详细日志 |
+| `qq_bypass_user_ids` | 列表 | `[]` | 群聊中跳过防抖的 QQ 号列表（这些 QQ 号触发机器人后不缓存/不合并/不阻止） |
 
 ### 配置示例
 
@@ -86,7 +86,7 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
   "timeout_seconds": 30,
   "enabled": true,
   "cancel_on_new_message": true,
-  "debug_mode": false
+  "qq_bypass_user_ids": ["123456789"]
 }
 ```
 
@@ -224,102 +224,54 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 当启用 `cancel_on_new_message` 时，插件会在 LLM 处理期间检测新消息，并智能取消过时的回复。
 
-### 工作原理
-
-#### 核心钩子
-
-插件使用三个 AstrBot 事件钩子协同工作：
+### 核心钩子
 
 | 钩子 | 执行时机 | 作用 |
 |------|----------|------|
-| `on_waiting_llm_request` | session lock **之前** | 检测新消息到达，标记旧响应需丢弃 |
+| `on_waiting_llm_request` | session lock **之前** | 检测新消息到达；精确标记旧 LLM 请求 token 需丢弃；管理等待锁的消息队列 |
 | `on_llm_request` | session lock **之后** | BERT 判断完整性，管理缓冲区 |
-| `on_llm_response` | LLM 响应返回后 | 检查是否需要丢弃响应 |
+| `on_llm_response` | LLM 响应返回后 | 按请求 token 精确检查是否需要丢弃响应 |
 
-#### 关键时序
+### Request Token 级丢弃
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  消息1: "小面包小面包"                                            │
-├─────────────────────────────────────────────────────────────────┤
-│  T1: on_waiting_llm_request(消息1)                                  │
-│      → 无旧任务，跳过                                             │
-│                                                                 │
-│  T2: on_llm_request(消息1)                                       │
-│      → BERT 判断: 0.04 (未完整)                                   │
-│      → buffer = ["小面包小面包"]                                  │
-│      → event.stop_event() 阻止发送                               │
-│      → 启动 30秒 监控任务                                         │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓ 3秒后
-┌─────────────────────────────────────────────────────────────────┐
-│  消息2: "我想你了"                                               │
-├─────────────────────────────────────────────────────────────────┤
-│  T3: on_waiting_llm_request(消息2)                                  │
-│      → 取消监控任务 ✅                                            │
-│                                                                 │
-│  T4: on_llm_request(消息2)                                       │
-│      → 检测到 waiting_sessions 有消息1                            │
-│      → buffer = ["小面包小面包", "我想你了"]                       │
-│      → BERT 判断: 0.97 (完整)                                     │
-│      → req.prompt = "小面包小面包 我想你了"                        │
-│      → pending_llm_sessions["session"] = "小面包小面包 我想你了"   │
-│      → 发送 LLM 请求 🚀                                           │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓ 2秒后 (LLM 还在处理中)
-┌─────────────────────────────────────────────────────────────────┐
-│  消息3: "想和你聊聊天"                                           │
-├─────────────────────────────────────────────────────────────────┤
-│  T5: on_will_llm_request(消息3) ⚡ 在 session lock 之前执行！      │
-│      → 检测到 pending_llm_sessions 有正在处理的请求               │
-│      → discard_responses.add("session") 标记丢弃 🎯              │
-│      → 恢复 "小面包小面包 我想你了" 到 buffer                      │
-│      → buffer = ["小面包小面包 我想你了"]                          │
-│                                                                 │
-│  T6: [被 session lock 阻塞，等待消息2的LLM完成...]                 │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓ 8秒后 (LLM 处理完成)
-┌─────────────────────────────────────────────────────────────────┐
-│  消息2 的 LLM 响应返回                                           │
-├─────────────────────────────────────────────────────────────────┤
-│  T7: on_llm_response(消息2的响应)                                 │
-│      → 检测到 discard_responses 包含此会话                        │
-│      → event.stop_event() 丢弃响应 🚫                            │
-│      → 用户看不到这个过时的回复 ✅                                 │
-└─────────────────────────────────────────────────────────────────┘
-                              ↓ session lock 释放
-┌─────────────────────────────────────────────────────────────────┐
-│  消息3 继续处理                                                  │
-├─────────────────────────────────────────────────────────────────┤
-│  T8: on_llm_request(消息3)                                       │
-│      → buffer = ["小面包小面包 我想你了", "想和你聊聊天"]          │
-│      → BERT 判断: 0.95 (完整)                                     │
-│      → req.prompt = "小面包小面包 我想你了 想和你聊聊天"           │
-│      → 发送 LLM 请求 🚀                                           │
-│                                                                 │
-│  T9: on_llm_response(消息3的响应)                                 │
-│      → 正常返回 ✅                                                │
-│      → 用户看到完整的回复 🎉                                      │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### 为什么需要 `on_waiting_llm_request`？
-
-AstrBot 使用 **session lock** 防止同一会话的并发 LLM 请求。这意味着：
+当前实现不再使用粗粒度的 `session_id` 级丢弃标记，而是为每一次真正放行给 LLM 的请求生成唯一 token：
 
 ```
-消息2 正在调用 LLM
-    ↓
-消息3 到达
-    ↓
-消息3 的 on_llm_request 被 session lock 阻塞
-    ↓
-等待消息2 的 LLM 完成后才能执行
-    ↓
-此时检测"新消息"已经太晚了！
+token = "{session_id}:{msg_id}:{seq}"
 ```
 
-**解决方案**：`on_waiting_llm_request` 钩子在 **session lock 之前** 执行，让我们能在第一时间检测到新消息并标记旧响应需要丢弃。
+- `pending_llm_request_tokens`：记录每个 session 当前正在等待响应的 token。
+- `discard_llm_request_tokens`：记录需要丢弃响应的具体 token。
+
+当 `cancel_on_new_message=true` 且同 session 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；B 或后续请求的 token 不会误杀。
+
+### 关键时序
+
+```
+消息1: "你好"
+  → on_llm_request 判断完整，生成 token_A，放行 LLM
+
+消息2: "在吗"（LLM 还在处理消息1）
+  → on_waiting_llm_request:
+       cancel_on_new_message=true  → 将 token_A 加入 discard
+       cancel_on_new_message=false → 不丢弃，等待 AstrBot session lock 自然排队
+
+消息1 的响应返回
+  → on_llm_response:
+       token 命中 discard → 清空 completion_text / result_chain / reasoning / tools
+       token 未命中      → 正常返回
+```
+
+### `cancel_on_new_message` 开关行为
+
+- **`true`（默认）**：
+  - 同 session 新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
+  - 同 session 已有 pending LLM 请求时，将旧请求的 token 标记为 discard。
+- **`false`**：
+  - 不取消前一个正在等待 session lock 的消息。
+  - 不因为 pending LLM 强制合并后续消息。
+  - 后续消息按 AstrBot session lock 自然排队处理。
+  - 同一用户连续发送的**未完整消息**仍会合并（依赖 `waiting_sessions`，与 cancel 开关无关）。
 
 ### 状态管理
 
@@ -327,27 +279,24 @@ AstrBot 使用 **session lock** 防止同一会话的并发 LLM 请求。这意�
 |----------|------|------|
 | `buffers` | `Dict[session_id, MessageBuffer]` | 存储未完成的消息 |
 | `waiting_sessions` | `Set[session_id]` | 标记正在等待更多消息的会话 |
-| `pending_llm_sessions` | `Dict[session_id, message_text]` | 记录正在处理 LLM 的会话及其消息 |
-| `discard_responses` | `Set[session_id]` | 标记需要丢弃响应的会话 |
+| `pending_llm_sessions` | `Set[session_id]` | 记录正在处理 LLM 的会话 |
+| `pending_llm_request_tokens` | `Dict[session_id, token]` | 记录当前正在等待响应的请求 token |
+| `discard_llm_request_tokens` | `Set[token]` | 需要丢弃响应的具体 token |
 | `monitor_tasks` | `Dict[session_id, Task]` | 超时监控任务 |
 | `skip_debounce_msg_ids` | `Set[msg_id]` | 跳过防抖的伪造消息 ID |
 
-### 消息恢复机制
+### QQ 白名单
 
-当旧响应被取消时，插件会将原消息内容恢复到 buffer：
+`qq_bypass_user_ids` 只在以下 QQ 平台的群聊中生效：
 
-```python
-# 在 on_waiting_llm_request 中
-if session_id in self.pending_llm_sessions:
-    old_message = self.pending_llm_sessions[session_id]  # "小面包 我想你了"
-    self.discard_responses.add(session_id)
-    
-    # 恢复到 buffer，与新消息合并
-    buffer.messages.insert(0, old_message)
-    # buffer 变为 ["小面包 我想你了", "想和你聊聊天"]
-```
+- `aiocqhttp`
+- `qq_official`
+- `qq_official_webhook`
+- `onebot`
+- `napcat`
+- `qq`
 
-这确保用户发送的所有内容都不会丢失。
+白名单用户不是"每句话都强制唤醒机器人"，而是：当 AstrBot 已经判定需要回复（已进入 LLM 流程）时，防抖插件不再缓存、合并、阻止或清空该消息。
 
 ---
 

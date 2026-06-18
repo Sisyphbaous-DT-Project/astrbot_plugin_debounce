@@ -6,7 +6,7 @@ AstrBot 消息防抖插件
 import os
 import time
 import asyncio
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -110,11 +110,25 @@ class DebouncePlugin(Star):
         # 跳过防抖的消息ID集合（伪造的消息）
         self.skip_debounce_msg_ids: set = set()
         
-        # 正在处理LLM请求的会话集合
+        # 是否在新消息到达时取消旧 LLM 回复
+        self.cancel_on_new_message: bool = self.config.get("cancel_on_new_message", True)
+
+        # QQ 群聊白名单用户 ID 集合（统一转成字符串）
+        self.qq_bypass_user_ids: Set[str] = set(
+            str(uid) for uid in (self.config.get("qq_bypass_user_ids", []) or [])
+        )
+
+        # 正在处理 LLM 请求的会话集合
         self.pending_llm_sessions: set = set()
         
-        # 需要丢弃下一个响应的会话集合（简化：只需要标记，不需要计数）
-        self.discard_next_response: set = set()
+        # LLM 请求 token 序列号
+        self._llm_request_seq: int = 0
+
+        # 正在等待响应的 LLM 请求 token {session_id: request_token}
+        self.pending_llm_request_tokens: Dict[str, str] = {}
+
+        # 需要丢弃响应的具体请求 token 集合
+        self.discard_llm_request_tokens: set = set()
         
         # 正在等待session lock的消息ID {session_id: msg_id}
         self.waiting_msg_ids: Dict[str, str] = {}
@@ -243,6 +257,91 @@ class DebouncePlugin(Star):
             self.buffers[session_id] = MessageBuffer()
         return self.buffers[session_id]
     
+    def _is_qq_bypass(self, event: AstrMessageEvent) -> bool:
+        """判断当前事件是否命中 QQ 群聊白名单"""
+        if not self.qq_bypass_user_ids:
+            return False
+
+        group_id = event.get_group_id()
+        sender_id = event.get_sender_id()
+        if not group_id or not sender_id:
+            return False
+        if sender_id not in self.qq_bypass_user_ids:
+            return False
+
+        # 只在明确 QQ 平台生效
+        qq_platforms = {"aiocqhttp", "qq_official", "qq_official_webhook", "onebot", "napcat", "qq"}
+
+        platform_name = ""
+        platform_id = ""
+        try:
+            platform_name = event.get_platform_name() or ""
+        except Exception:
+            pass
+        try:
+            platform_id = event.get_platform_id() or ""
+        except Exception:
+            pass
+        if not platform_name and hasattr(event, "platform_meta") and event.platform_meta:
+            platform_name = getattr(event.platform_meta, "name", "") or ""
+            platform_id = getattr(event.platform_meta, "id", "") or ""
+
+        name_hit = platform_name in qq_platforms
+        id_hit = platform_id in qq_platforms
+        if not name_hit and not id_hit:
+            logger.debug(
+                f"[Debounce] QQ白名单未命中（非QQ平台）: "
+                f"group={group_id}, user={sender_id}, platform_name={platform_name}, platform_id={platform_id}"
+            )
+            return False
+
+        return True
+
+    def _generate_llm_request_token(self, session_id: str, msg_id: str) -> str:
+        """生成唯一 LLM 请求 token"""
+        self._llm_request_seq += 1
+        return f"{session_id}:{msg_id}:{self._llm_request_seq}"
+
+    def _record_llm_request_token(
+        self,
+        event: AstrMessageEvent,
+        session_id: str,
+        msg_id: str,
+    ) -> str:
+        """记录本次 LLM 请求 token 到 event extra 与 pending 映射"""
+        token = self._generate_llm_request_token(session_id, msg_id)
+        event.set_extra("_debounce_request_token", token)
+        self.pending_llm_request_tokens[session_id] = token
+        self.pending_llm_sessions.add(session_id)
+        return token
+
+    def _discard_llm_response(
+        self,
+        event: AstrMessageEvent,
+        resp: LLMResponse,
+    ) -> None:
+        """丢弃 LLM 响应：清空所有可能产生用户可见输出的字段"""
+        resp.completion_text = ""
+        if resp.result_chain is not None:
+            resp.result_chain.chain = []
+
+        # 清理思考内容，避免 ResultDecorateStage 继续注入
+        resp.reasoning_content = None
+        resp.reasoning_signature = None
+        if hasattr(event, "_extras"):
+            event._extras.pop("_llm_reasoning_content", None)
+
+        # 清理工具调用信息，避免后续插件继续触发工具流程
+        # 使用 getattr 防御不同 AstrBot 版本或假响应对象
+        if getattr(resp, "tools_call_name", None) is not None:
+            resp.tools_call_name = []
+        if getattr(resp, "tools_call_args", None) is not None:
+            resp.tools_call_args = []
+        if getattr(resp, "tools_call_ids", None) is not None:
+            resp.tools_call_ids = []
+        if getattr(resp, "tools_call_extra_content", None) is not None:
+            resp.tools_call_extra_content = {}
+
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
         """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
@@ -262,35 +361,58 @@ class DebouncePlugin(Star):
         session_id = event.message_obj.session_id
         msg_id = event.message_obj.message_id
         
+        # QQ 群聊白名单直接跳过
+        if self._is_qq_bypass(event):
+            logger.debug(
+                f"[Debounce] QQ白名单命中，跳过防抖: "
+                f"group={event.get_group_id()}, user={event.get_sender_id()}, msg_id={msg_id}"
+            )
+            return
+
         # 跳过伪造消息
         if msg_id in self.skip_debounce_msg_ids:
             # 不在这里移除，留到 on_llm_request 移除
             logger.debug(f"[Debounce] 检测到伪造消息（跳过状态检查）: {session_id}")
             return
         
-        # 如果该session有消息正在等待锁，取消它（只处理最新的消息）
-        if session_id in self.waiting_msg_ids:
-            old_msg_id = self.waiting_msg_ids[session_id]
-            self.should_cancel_msg_ids.add(old_msg_id)
-            logger.debug(f"[Debounce] 标记前一个等待中的消息应被取消: {session_id}, msg_id: {old_msg_id}")
-        
         # 记录当前消息正在等待锁
-        self.waiting_msg_ids[session_id] = msg_id
-        
-        # 取消之前的监控任务
+        # cancel_on_new_message=true 时：新消息到达会取消前一个正在等待锁的消息，并取而代之
+        # cancel_on_new_message=false 时：不主动干预因 session lock 排队的消息，避免覆盖旧消息的 waiting 记录
+        if self.cancel_on_new_message:
+            if session_id in self.waiting_msg_ids:
+                old_msg_id = self.waiting_msg_ids[session_id]
+                self.should_cancel_msg_ids.add(old_msg_id)
+                logger.debug(f"[Debounce] 标记前一个等待中的消息应被取消: {session_id}, msg_id: {old_msg_id}")
+            self.waiting_msg_ids[session_id] = msg_id
+        else:
+            if session_id not in self.waiting_msg_ids:
+                self.waiting_msg_ids[session_id] = msg_id
+            else:
+                logger.debug(
+                    f"[Debounce] cancel_on_new_message 已关闭，保留前一个等待中的消息记录: "
+                    f"session={session_id}, existing_msg_id={self.waiting_msg_ids[session_id]}, new_msg_id={msg_id}"
+                )
+
+        # 取消之前的监控任务（同一用户连续未完整消息的合并逻辑需要重启监控）
         if session_id in self.monitor_tasks:
             self.monitor_tasks[session_id].cancel()
             del self.monitor_tasks[session_id]
             logger.debug(f"[Debounce] 新消息到达，取消监控任务: {session_id}")
-        
-        # 如果之前的请求还在处理中，标记需要丢弃其响应
-        if session_id in self.pending_llm_sessions:
-            self.discard_next_response.add(session_id)
-            logger.debug(f"[Debounce] 新消息到达，标记旧LLM响应需要丢弃: {session_id}")
-            
-            # 恢复消息到buffer（保证内容完整）
-            buffer = self._get_buffer(session_id)
-            # 注意：不需要恢复消息内容，因为buffer中已经有等待的消息了
+
+        # 如果之前的请求还在处理中，标记需要丢弃其响应（精确到具体 token）
+        if session_id in self.pending_llm_request_tokens:
+            old_token = self.pending_llm_request_tokens[session_id]
+            if self.cancel_on_new_message:
+                self.discard_llm_request_tokens.add(old_token)
+                logger.debug(
+                    f"[Debounce] 新消息到达，标记旧LLM请求需要丢弃: "
+                    f"session={session_id}, old_token={old_token}, new_msg_id={msg_id}"
+                )
+            else:
+                logger.debug(
+                    f"[Debounce] cancel_on_new_message 已关闭，不丢弃旧LLM请求: "
+                    f"session={session_id}, old_token={old_token}, new_msg_id={msg_id}"
+                )
     
     @filter.on_llm_request(priority=100)
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
@@ -312,6 +434,17 @@ class DebouncePlugin(Star):
         message_text = event.message_str.strip()
         msg_id = event.message_obj.message_id
         
+        # QQ 群聊白名单直接跳过
+        if self._is_qq_bypass(event):
+            logger.debug(
+                f"[Debounce] QQ白名单命中，跳过防抖: "
+                f"group={event.get_group_id()}, user={event.get_sender_id()}, msg_id={msg_id}"
+            )
+            # 白名单消息不占用 waiting_msg_ids，避免影响普通用户的防抖状态
+            if self.waiting_msg_ids.get(session_id) == msg_id:
+                del self.waiting_msg_ids[session_id]
+            return
+
         # 清除等待记录（当前消息获得了锁）
         if self.waiting_msg_ids.get(session_id) == msg_id:
             del self.waiting_msg_ids[session_id]
@@ -348,18 +481,20 @@ class DebouncePlugin(Star):
         # 跳过伪造消息（已经是超时后主动发送的，直接通过）
         if msg_id in self.skip_debounce_msg_ids:
             self.skip_debounce_msg_ids.remove(msg_id)
-            # 标记正在处理LLM请求
-            self.pending_llm_sessions.add(session_id)
-            logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}")
+            # 记录本次 LLM 请求 token
+            self._record_llm_request_token(event, session_id, msg_id)
+            logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}, token={event.get_extra('_debounce_request_token')}")
             return
         
         buffer = self._get_buffer(session_id)
         threshold = self.config.get("send_threshold", 0.5)
         timeout_seconds = self.config.get("timeout_seconds", 30)
         
-        # 关键修复：如果该会话正在等待中 OR 有LLM正在处理，将新消息添加到buffer
+        # 关键修复：如果该会话正在等待中，或者允许取消旧回复且有LLM正在处理，将新消息添加到buffer
         # 这样可以确保连续多条消息都能正确合并
-        should_merge = (session_id in self.waiting_sessions) or (session_id in self.pending_llm_sessions)
+        should_merge = (session_id in self.waiting_sessions) or (
+            self.cancel_on_new_message and session_id in self.pending_llm_sessions
+        )
         
         if should_merge:
             buffer.add(message_text, event)
@@ -383,11 +518,10 @@ class DebouncePlugin(Star):
                 # 注意：不清空buffer！等LLM成功响应后再清空
                 # 因为在响应前可能还有新消息到达,需要全部合并
                 
-                # 注意：不清除discard标记！因为旧的LLM响应可能还在路上
-                # 旧响应到达时会检测到discard标记并被丢弃
+                # 旧 LLM 响应到达时会通过具体 token 判断是否丢弃
                 
                 # 标记该会话正在处理新的 LLM 请求
-                self.pending_llm_sessions.add(session_id)
+                self._record_llm_request_token(event, session_id, msg_id)
                 return
             
             # 只有一条消息，需要判断完整性
@@ -411,11 +545,8 @@ class DebouncePlugin(Star):
                 
                 # 注意：不清空buffer！等LLM成功响应后再清空
                 
-                # 清除丢弃标记（这是新的请求，不应该被丢弃）
-                self.discard_next_response.discard(session_id)
-                
                 # 标记该会话正在处理新的 LLM 请求
-                self.pending_llm_sessions.add(session_id)
+                self._record_llm_request_token(event, session_id, msg_id)
                 return  # 让这条消息正常发送
             else:
                 # 还是不完整，阻止当前消息
@@ -439,10 +570,8 @@ class DebouncePlugin(Star):
         
         if is_complete:
             # 完整，让消息通过（不清空buffer,等LLM响应后清空）
-            # 清除丢弃标记（这是新的请求，不应该被丢弃）
-            self.discard_next_response.discard(session_id)
             # 标记该会话正在处理 LLM 请求
-            self.pending_llm_sessions.add(session_id)
+            self._record_llm_request_token(event, session_id, msg_id)
             return
         else:
             # 不完整，阻止发送，启动监控任务
@@ -466,22 +595,49 @@ class DebouncePlugin(Star):
         if usage_scope == "private" and not is_private:
             return
         
-        session_id = event.message_obj.session_id
+        # QQ 群聊白名单直接跳过
+        if self._is_qq_bypass(event):
+            logger.debug(
+                f"[Debounce] QQ白名单命中，跳过防抖: "
+                f"group={event.get_group_id()}, user={event.get_sender_id()}, "
+                f"msg_id={event.message_obj.message_id}"
+            )
+            return
         
-        # 检查是否需要丢弃这个回复
-        if session_id in self.discard_next_response:
-            logger.debug(f"[Debounce] 已丢弃过时的 LLM 回复: {session_id}")
-            # 输出空文本
-            resp.completion_text = ""
+        session_id = event.message_obj.session_id
+        token = event.get_extra("_debounce_request_token")
+
+        # 检查是否需要丢弃这个回复（精确匹配请求 token）
+        if token and token in self.discard_llm_request_tokens:
+            logger.debug(f"[Debounce] 已丢弃过时的 LLM 回复: session={session_id}, token={token}")
+            self._discard_llm_response(event, resp)
+            self.discard_llm_request_tokens.discard(token)
+        elif token:
+            # token 存在但未命中 discard，说明是正常响应
+            logger.debug(f"[Debounce] LLM 响应 token 未命中丢弃: session={session_id}, token={token}")
+            # 只有成功的响应才清空buffer；如果该 session 仍在等待更多消息，保留 buffer 不冲掉等待内容
+            if session_id in self.buffers and session_id not in self.waiting_sessions:
+                self.buffers[session_id].clear()
+                logger.debug(f"[Debounce] LLM响应成功,清空buffer: {session_id}")
         else:
-            # 只有成功的响应才清空buffer
-            if session_id in self.buffers:
+            # 没有 token 的响应（如模型加载失败直接放行的路径），保持原有行为
+            if session_id in self.buffers and session_id not in self.waiting_sessions:
                 self.buffers[session_id].clear()
                 logger.debug(f"[Debounce] LLM响应成功,清空buffer: {session_id}")
         
         # 清除待处理标记(无论是否丢弃,这个LLM会话都已结束)
-        self.pending_llm_sessions.discard(session_id)
-        self.discard_next_response.discard(session_id)
+        # 仅当 pending token 与当前 token 一致时才删除，避免旧响应误删新请求的 token
+        if session_id in self.pending_llm_request_tokens:
+            if self.pending_llm_request_tokens[session_id] == token:
+                del self.pending_llm_request_tokens[session_id]
+                self.pending_llm_sessions.discard(session_id)
+            else:
+                logger.debug(
+                    f"[Debounce] pending token 与当前响应不一致，保留新请求: "
+                    f"session={session_id}, current={token}, pending={self.pending_llm_request_tokens[session_id]}"
+                )
+        else:
+            self.pending_llm_sessions.discard(session_id)
     
     async def _timeout_checker(self):
         """后台任务：定期清理过期的缓冲区"""
@@ -513,7 +669,8 @@ class DebouncePlugin(Star):
         
         self.buffers.clear()
         self.pending_llm_sessions.clear()
-        self.discard_next_response.clear()
+        self.pending_llm_request_tokens.clear()
+        self.discard_llm_request_tokens.clear()
         self.skip_debounce_msg_ids.clear()
         self.waiting_sessions.clear()
         self.waiting_msg_ids.clear()
