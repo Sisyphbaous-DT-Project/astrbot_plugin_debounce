@@ -1,7 +1,7 @@
 # AstrBot 消息防抖插件
 
 > ⚠️ **注意：本插件仅支持 AstrBot 4.11+ 版本使用**
-> 
+>
 <div align="center">
 
 [![GitHub stars](https://img.shields.io/github/stars/advent259141/astrbot_plugin_debounce?style=flat-square)](https://github.com/yourusername/astrbot_plugin_debounce)
@@ -74,6 +74,7 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 | `send_threshold` | 浮点 | `0.5` | 完整性判断阈值（0-1），越高越严格 |
 | `timeout_seconds` | 整数 | `30` | 超时自动发送时间（秒），设为 0 禁用 |
 | `enabled` | 布尔 | `true` | 是否启用插件 |
+| `usage_scope` | 选择 | `both` | 使用场景：`both` / `group` / `private` |
 | `cancel_on_new_message` | 布尔 | `true` | LLM 回复前收到新消息时取消回复 |
 | `qq_bypass_user_ids` | 列表 | `[]` | 群聊中跳过防抖的 QQ 号列表（这些 QQ 号触发机器人后不缓存/不合并/不阻止） |
 
@@ -85,6 +86,7 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
   "send_threshold": 0.6,
   "timeout_seconds": 30,
   "enabled": true,
+  "usage_scope": "both",
   "cancel_on_new_message": true,
   "qq_bypass_user_ids": ["123456789"]
 }
@@ -99,10 +101,10 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 ```
 用户: 如果明天不下雨
       ↓ 插件判断：未完整，等待...
-      
+
 用户: 我们去爬山吧
       ↓ 插件判断：完整，发送给 LLM
-      
+
 LLM:  好的！如果明天天气好，我们可以一起去爬山~
 ```
 
@@ -116,12 +118,23 @@ A: 我们去爬山吧
       ↓ 判断：完整，发送给 LLM
       ⏳ LLM 正在思考中...
 
-B: 顺便带上野餐垫
-      ↓ 检测到：同群普通消息在等待回复时到达
-      ❌ 截断旧 LLM 回复
-      ✅ 合并缓存内容与新消息，重新发送给 LLM
+A: 顺便带上野餐垫
+      ↓ 检测到：同一群友在等待回复时继续补充
+      ❌ 截断 A 的旧 LLM 回复
+      ✅ 合并 A 的缓存内容与新消息，重新发送给 LLM
 
 LLM:  好的！明天天气好的话，我们去爬山，也可以带上野餐垫~
+```
+
+同一群里的其他普通群友会使用自己的防抖窗口，不会截断或合并 A 的消息：
+
+```
+A: 如果明天不下雨我们去爬山吧
+      ↓ 发送给 LLM，等待回复中...
+
+B: 顺便带上野餐垫
+      ↓ 进入 B 自己的防抖窗口
+      ✅ 不截断 A 的回复，不合并 A 的缓存
 ```
 
 ### 场景 3：超时处理
@@ -129,9 +142,9 @@ LLM:  好的！明天天气好的话，我们去爬山，也可以带上野餐�
 ```
 用户: 虽然今天很累
       ↓ 等待 30 秒...
-      
+
       ↓ 超时，自动发送
-      
+
 LLM:  虽然今天很累，但还是要注意休息哦！
 ```
 
@@ -192,7 +205,7 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 ### Q2: 模型下载失败怎么办？
 
-**A**: 
+**A**:
 1. 检查网络连接
 2. 手动下载模型文件放入 `models/` 目录
 3. 或切换到 `small` 模型（体积更小）
@@ -231,29 +244,32 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 ### Request Token 级丢弃
 
-当前实现不再使用粗粒度的 `session_id` 级丢弃标记，而是为每一次真正放行给 LLM 的请求生成唯一 token：
+当前实现不再使用粗粒度的 `session_id` 级丢弃标记，而是先计算防抖 key，再为每一次真正放行给 LLM 的请求生成唯一 token。私聊的防抖 key 是原 `session_id`；群聊的防抖 key 是 `session_id + sender_id`，也就是群内按发送者独立防抖。
 
 ```
-token = "{session_id}:{msg_id}:{seq}"
+token = "{debounce_key}:{msg_id}:{seq}"
 ```
 
-- `pending_llm_request_tokens`：记录每个 session 当前正在等待响应的 token。
+- `pending_llm_request_tokens`：记录每个防抖 key 当前正在等待响应的 token。
 - `discard_llm_request_tokens`：记录需要丢弃响应的具体 token。
 
-当 `cancel_on_new_message=true` 且同 session 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；B 或后续请求的 token 不会误杀。
+当 `cancel_on_new_message=true` 且同一防抖 key 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；其他群友或后续请求的 token 不会误杀。
 
-在群聊中，`session_id` 通常对应整个群，因此普通群友的新消息会参与同一个防抖窗口：A 的回复还在生成时，A 继续补充或 B 插话，都会截断旧回复，并把已缓存内容与新消息合并后重新交给模型。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
+在群聊中，普通群友之间互不干扰：A 的回复还在生成时，A 继续补充会截断 A 自己的旧回复，并把 A 已缓存内容与新消息合并后重新交给模型；B 插话只进入 B 自己的防抖窗口，不会截断或合并 A 的内容。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
 
 ### 关键时序
 
 ```
-消息1: "你好"
+同一群友消息1: "你好"
   → on_llm_request 判断完整，生成 token_A，放行 LLM
 
-消息2: "在吗"（LLM 还在处理消息1）
+同一群友消息2: "在吗"（LLM 还在处理消息1）
   → on_waiting_llm_request:
        cancel_on_new_message=true  → 将 token_A 加入 discard
        cancel_on_new_message=false → 不丢弃，等待 AstrBot session lock 自然排队
+
+其他群友消息3: "我也问一句"
+  → 使用另一个 debounce_key，不会命中 token_A
 
 消息1 的响应返回
   → on_llm_response:
@@ -264,9 +280,10 @@ token = "{session_id}:{msg_id}:{seq}"
 ### `cancel_on_new_message` 开关行为
 
 - **`true`（默认）**：
-  - 同 session 新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
-  - 同 session 已有 pending LLM 请求时，将旧请求的 token 标记为 discard。
-  - 群聊里普通群友共享同一个 session 防抖窗口，跨用户插话会截断旧回复并合并上下文；白名单用户不会参与这套逻辑。
+  - 同一防抖 key 的新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
+  - 同一防抖 key 已有 pending LLM 请求时，将旧请求的 token 标记为 discard。
+  - 群聊里普通群友按发送者独立防抖，跨用户插话不会截断旧回复，也不会合并上下文；白名单用户不会参与这套逻辑。
+  - 对流式输出或模型错误响应，已发送出去的内容无法撤回；取消旧回复主要作用于最终 LLMResponse 的非流式发送阶段。
 - **`false`**：
   - 不取消前一个正在等待 session lock 的消息。
   - 不因为 pending LLM 强制合并后续消息。
@@ -277,12 +294,12 @@ token = "{session_id}:{msg_id}:{seq}"
 
 | 状态集合 | 类型 | 作用 |
 |----------|------|------|
-| `buffers` | `Dict[session_id, MessageBuffer]` | 存储未完成的消息 |
-| `waiting_sessions` | `Set[session_id]` | 标记正在等待更多消息的会话 |
-| `pending_llm_sessions` | `Set[session_id]` | 记录正在处理 LLM 的会话 |
-| `pending_llm_request_tokens` | `Dict[session_id, token]` | 记录当前正在等待响应的请求 token |
+| `buffers` | `Dict[debounce_key, MessageBuffer]` | 存储未完成的消息 |
+| `waiting_sessions` | `Set[debounce_key]` | 标记正在等待更多消息的防抖 key |
+| `pending_llm_sessions` | `Set[debounce_key]` | 记录正在处理 LLM 的防抖 key |
+| `pending_llm_request_tokens` | `Dict[debounce_key, token]` | 记录当前正在等待响应的请求 token |
 | `discard_llm_request_tokens` | `Set[token]` | 需要丢弃响应的具体 token |
-| `monitor_tasks` | `Dict[session_id, Task]` | 超时监控任务 |
+| `monitor_tasks` | `Dict[debounce_key, Task]` | 超时监控任务 |
 | `skip_debounce_msg_ids` | `Set[msg_id]` | 跳过防抖的伪造消息 ID |
 
 ### QQ 白名单
