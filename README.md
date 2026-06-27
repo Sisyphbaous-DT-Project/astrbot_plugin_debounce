@@ -73,9 +73,10 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 | `model_type` | 选择 | `small` | 模型类型：`small`（轻量快速）/ `normal`（精准度高） |
 | `send_threshold` | 浮点 | `0.5` | 完整性判断阈值（0-1），越高越严格 |
 | `timeout_seconds` | 整数 | `30` | 超时自动发送时间（秒），设为 0 禁用 |
-| `enabled` | 布尔 | `true` | 是否启用插件 |
+| `enabled` | 布尔 | `true` | 插件总开关，关闭后所有功能都不生效 |
+| `sentence_debounce_enabled` | 布尔 | `true` | 是否启用句子完整性判断、等待、缓存和超时发送 |
 | `usage_scope` | 选择 | `both` | 使用场景：`both` / `group` / `private` |
-| `cancel_on_new_message` | 布尔 | `true` | LLM 回复前收到新消息时取消回复 |
+| `cancel_on_new_message` | 布尔 | `true` | LLM 回复前收到同一用户新消息时取消/覆盖旧回复 |
 | `qq_bypass_user_ids` | 列表 | `[]` | 群聊中跳过防抖的 QQ 号列表（这些 QQ 号触发机器人后不缓存/不合并/不阻止） |
 
 ### 配置示例
@@ -86,9 +87,20 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
   "send_threshold": 0.6,
   "timeout_seconds": 30,
   "enabled": true,
+  "sentence_debounce_enabled": true,
   "usage_scope": "both",
   "cancel_on_new_message": true,
   "qq_bypass_user_ids": ["123456789"]
+}
+```
+
+只关闭句子完整性防抖、但保留“新消息取消旧回复”：
+
+```json
+{
+  "enabled": true,
+  "sentence_debounce_enabled": false,
+  "cancel_on_new_message": true
 }
 ```
 
@@ -239,7 +251,7 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 | 钩子 | 执行时机 | 作用 |
 |------|----------|------|
 | `on_waiting_llm_request` | session lock **之前** | 检测新消息到达；精确标记旧 LLM 请求 token 需丢弃；管理等待锁的消息队列 |
-| `on_llm_request` | session lock **之后** | BERT 判断完整性，管理缓冲区 |
+| `on_llm_request` | session lock **之后** | 记录请求 token；启用 `sentence_debounce_enabled` 时执行 BERT 完整性判断并管理缓冲区 |
 | `on_llm_response` | LLM 响应返回后 | 按请求 token 精确检查是否需要丢弃响应 |
 
 ### Request Token 级丢弃
@@ -256,6 +268,8 @@ token = "{debounce_key}:{msg_id}:{seq}"
 当 `cancel_on_new_message=true` 且同一防抖 key 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；其他群友或后续请求的 token 不会误杀。
 
 在群聊中，普通群友之间互不干扰：A 的回复还在生成时，A 继续补充会截断 A 自己的旧回复，并把 A 已缓存内容与新消息合并后重新交给模型；B 插话只进入 B 自己的防抖窗口，不会截断或合并 A 的内容。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
+
+`sentence_debounce_enabled` 只控制句子完整性判断、等待、缓存和超时伪造事件。关闭它时，普通当前消息不会再因为完整性判断被等待或拦截；`cancel_on_new_message` 仍然按同一防抖 key 保持原有覆盖逻辑，包括取消仍在等待 session lock 的旧消息、标记旧请求 token，并在旧响应返回时丢弃旧回复。
 
 ### 关键时序
 

@@ -165,6 +165,14 @@ class DebouncePlugin(Star):
         self._timeout_task = asyncio.create_task(self._timeout_checker())
         logger.debug("消息防抖插件后台任务已启动")
 
+        if not self.config.get("enabled", True):
+            logger.debug("插件总开关未启用，跳过模型预加载")
+            return
+
+        if not self._is_sentence_debounce_enabled():
+            logger.debug("句子完整性防抖未启用，跳过模型预加载")
+            return
+
         # 异步预加载模型
         try:
             await self._load_classifier_async()
@@ -279,6 +287,29 @@ class DebouncePlugin(Star):
         if debounce_key not in self.buffers:
             self.buffers[debounce_key] = MessageBuffer()
         return self.buffers[debounce_key]
+
+    def _is_sentence_debounce_enabled(self) -> bool:
+        """是否启用句子完整性防抖等待。"""
+        return self.config.get("sentence_debounce_enabled", True)
+
+    def _clear_sentence_debounce_state(self, reason: str) -> None:
+        """清理句子完整性防抖产生的等待状态。"""
+        debounce_keys = set(self.waiting_sessions) | set(self.monitor_tasks)
+        monitor_tasks = list(self.monitor_tasks.values())
+        for task in monitor_tasks:
+            task.cancel()
+        if self.buffers or self.waiting_sessions or self.monitor_tasks:
+            logger.debug(f"[Debounce] 清理句子完整性防抖状态: {reason}")
+        self.monitor_tasks.clear()
+        self.waiting_sessions.clear()
+        for debounce_key in debounce_keys:
+            if debounce_key in self.pending_llm_request_tokens:
+                continue
+            if debounce_key in self.pending_llm_sessions:
+                continue
+            buffer = self.buffers.pop(debounce_key, None)
+            if buffer:
+                buffer.clear()
 
     def _ensure_monitor_task(self, debounce_key: str, timeout_seconds: int) -> None:
         """确保仍在等待的防抖 key 有超时监控任务。"""
@@ -436,6 +467,9 @@ class DebouncePlugin(Star):
             logger.debug(f"[Debounce] 检测到伪造消息（跳过状态检查）: {debounce_key}")
             return
 
+        if not self._is_sentence_debounce_enabled():
+            self._clear_sentence_debounce_state("on_waiting_llm_request")
+
         # 记录当前消息正在等待锁
         # cancel_on_new_message=true 时：新消息到达会取消前一个正在等待锁的消息，并取而代之
         # cancel_on_new_message=false 时：不主动干预因 session lock 排队的消息，避免覆盖旧消息的 waiting 记录
@@ -525,6 +559,17 @@ class DebouncePlugin(Star):
         if msg_id in self.should_cancel_msg_ids:
             self.should_cancel_msg_ids.remove(msg_id)
             self.should_cancel_msg_timestamps.pop(msg_id, None)
+            if not self._is_sentence_debounce_enabled():
+                logger.debug(
+                    f"[Debounce] 句子完整性防抖已关闭，旧排队消息加入合并缓存并取消: "
+                    f"session={session_id}, key={debounce_key}, msg_id={msg_id}"
+                )
+                if message_text:
+                    buffer = self._get_buffer(debounce_key)
+                    buffer.add(message_text, event)
+                event.stop_event()
+                return
+
             timeout_seconds = self.config.get("timeout_seconds", 30)
             if not message_text:
                 self._ensure_monitor_task(debounce_key, timeout_seconds)
@@ -541,6 +586,39 @@ class DebouncePlugin(Star):
             )
             self._ensure_monitor_task(debounce_key, timeout_seconds)
             event.stop_event()
+            return
+
+        if not self._is_sentence_debounce_enabled():
+            self._clear_sentence_debounce_state("on_llm_request")
+            if msg_id in self.skip_debounce_msg_ids:
+                self.skip_debounce_msg_ids.remove(msg_id)
+                self.skip_debounce_msg_timestamps.pop(msg_id, None)
+                self._record_llm_request_token(event, debounce_key, msg_id)
+                logger.debug(
+                    f"[Debounce] 句子完整性防抖已关闭，伪造消息直接通过: "
+                    f"session={session_id}, key={debounce_key}, "
+                    f"token={event.get_extra('_debounce_request_token')}"
+                )
+                return
+            buffer = self._get_buffer(debounce_key)
+            should_merge = self.cancel_on_new_message and bool(buffer.messages)
+            if buffer.messages and not should_merge:
+                logger.debug(
+                    f"[Debounce] 句子完整性防抖已关闭，当前消息独立处理，重置旧buffer: "
+                    f"session={session_id}, key={debounce_key}, old_buffer消息数: {len(buffer.messages)}"
+                )
+                buffer.clear()
+            if message_text:
+                buffer.add(message_text, event)
+            if should_merge and len(buffer.messages) > 1:
+                req.prompt = buffer.get_full_text()
+                logger.debug(f"[Debounce] 句子完整性防抖已关闭，合并消息直接发送: {req.prompt}")
+            self._record_llm_request_token(event, debounce_key, msg_id)
+            logger.debug(
+                f"[Debounce] 句子完整性防抖已关闭，当前消息直接进入 LLM: "
+                f"session={session_id}, key={debounce_key}, "
+                f"token={event.get_extra('_debounce_request_token')}"
+            )
             return
 
         # 检查模型是否加载成功，如果未加载则尝试加载
@@ -683,6 +761,9 @@ class DebouncePlugin(Star):
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         """LLM 响应后的钩子 - 用于丢弃过时的响应"""
         if self._terminating:
+            return
+
+        if not self.config.get("enabled", True):
             return
 
         # 检查使用场景
@@ -854,6 +935,14 @@ class DebouncePlugin(Star):
         try:
             # 等待超时时间
             await asyncio.sleep(timeout_seconds)
+
+            if not self.config.get("enabled", True) or not self._is_sentence_debounce_enabled():
+                self.waiting_sessions.discard(debounce_key)
+                buffer = self.buffers.pop(debounce_key, None)
+                if buffer:
+                    buffer.clear()
+                logger.debug(f"[Debounce] 防抖等待已关闭，取消超时伪造事件: {debounce_key}")
+                return
 
             # 检查buffer是否还在等待（可能已被新消息触发发送）
             if debounce_key not in self.waiting_sessions:

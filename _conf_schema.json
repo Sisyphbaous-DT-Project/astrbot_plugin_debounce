@@ -20,9 +20,15 @@
     },
     "enabled": {
         "type": "bool",
-        "description": "是否启用消息防抖功能",
+        "description": "是否启用插件总开关",
         "default": true,
-        "hint": "关闭后插件将不拦截任何消息"
+        "hint": "关闭后，句子完整性防抖和新消息取消旧回复两个功能都不生效"
+    },
+    "sentence_debounce_enabled": {
+        "type": "bool",
+        "description": "是否启用句子完整性防抖等待",
+        "default": true,
+        "hint": "开启后会调用模型判断句子是否完整，不完整时等待、缓存并在超时后发送；关闭后不再执行完整性等待，但不影响 cancel_on_new_message"
     },
     "usage_scope": {
         "type": "string",
@@ -35,7 +41,7 @@
         "type": "bool",
         "description": "LLM 回复前收到新消息时取消回复",
         "default": true,
-        "hint": "开启后，若用户在等待 LLM 回复时又发送消息，会取消当前回复并合并新消息"
+        "hint": "开启后，若同一用户在等待 LLM 回复时又发送消息，会按原逻辑取消/覆盖旧回复；可独立于句子完整性防抖使用"
     },
     "qq_bypass_user_ids": {
         "type": "list",
