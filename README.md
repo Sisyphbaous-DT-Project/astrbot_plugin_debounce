@@ -8,7 +8,7 @@
 [![GitHub license](https://img.shields.io/github/license/advent259141/astrbot_plugin_debounce?style=flat-square)](LICENSE)
 [![AstrBot](https://img.shields.io/badge/AstrBot-v4.11+-blue?style=flat-square)](https://github.com/AstrBotdevs/AstrBot)
 
-**使用 BERT 模型智能判断用户是否说完一句话，减少不必要的 LLM 调用**
+**兼顾句子完整性防抖与私聊新消息抢占，按顺序合并连续补充内容**
 
 </div>
 
@@ -28,8 +28,15 @@
 - ❌ 浪费 API 调用次数和费用
 - ❌ 用户体验不佳
 
-本插件通过训练的 BERT 模型**实时判断句子完整性**，只在用户说完整句话后才发送给 LLM，实现：
+本插件提供两套可以独立启用的机制：
+
+- `sentence_debounce_enabled`：通过训练后的 BERT 模型判断单条消息是否完整；不完整时等待后续补充，多条内容合并后直接发送，或在等待超时后兜底发送。
+- `cancel_on_new_message`：回复尚未最终发送时，合并同一用户继续补充的纯文字；符合条件的私聊还会请求停止旧 Agent，并重新生成一条完整回复。
+
+两套机制可以同时使用，也可以关闭模型等待、只保留新消息抢占与合并，实现：
+
 - ✅ 智能防抖，自动合并未完成的消息
+- ✅ 私聊新消息到达时及时作废尚未发送的旧回复
 - ✅ 减少 LLM 调用次数，节省成本
 - ✅ 提升对话质量和用户体验
 
@@ -38,6 +45,10 @@
 ## 🚀 功能特性
 
 - **智能判断**：基于 BERT 模型，准确识别中文句子是否完整
+- **私聊抢占**：普通纯文字私聊继续补充时，作废旧回复，并在支持的 AstrBot 上请求协作式停止旧 Agent
+- **不限条数合并**：同一防抖窗口中的连续补充按到达顺序合并重答
+- **群聊隔离**：群聊按发送者分别维护状态，不调用整个群会话的 stop
+- **独立开关**：可关闭模型判断和等待，只使用新消息取消旧回复功能
 - **双模型支持**：提供 Small（快速）和 Normal（精准）两种模型
 - **自动下载**：首次使用时自动从 ModelScope 下载模型
 - **灵活配置**：可调节判断阈值、超时时间等参数
@@ -76,7 +87,7 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 | `enabled` | 布尔 | `true` | 插件总开关，关闭后所有功能都不生效 |
 | `sentence_debounce_enabled` | 布尔 | `true` | 是否启用句子完整性判断、等待、缓存和超时发送 |
 | `usage_scope` | 选择 | `both` | 使用场景：`both` / `group` / `private` |
-| `cancel_on_new_message` | 布尔 | `true` | LLM 回复前收到同一用户新消息时取消/覆盖旧回复 |
+| `cancel_on_new_message` | 布尔 | `true` | 私聊纯文字新消息会在旧回复发送前请求停止旧 Agent 并合并重答；群聊保持 token 级丢弃 |
 | `qq_bypass_user_ids` | 列表 | `[]` | 群聊中跳过防抖的 QQ 号列表（这些 QQ 号触发机器人后不缓存/不合并/不阻止） |
 
 ### 配置示例
@@ -120,33 +131,33 @@ git clone https://github.com/yourusername/astrbot_plugin_debounce.git
 LLM:  好的！如果明天天气好，我们可以一起去爬山~
 ```
 
-### 场景 2：等待回复时继续补充（启用 cancel_on_new_message）
+### 场景 2：私聊回复期间继续补充（启用 cancel_on_new_message）
 
 ```
-A: 如果明天不下雨
-      ↓ 判断：未完整，缓存
-
-A: 我们去爬山吧
-      ↓ 判断：完整，发送给 LLM
+用户: 明天我们去爬山吧
+      ↓ 发送给 LLM
       ⏳ LLM 正在思考中...
 
-A: 顺便带上野餐垫
-      ↓ 检测到：同一群友在等待回复时继续补充
-      ❌ 截断 A 的旧 LLM 回复
-      ✅ 合并 A 的缓存内容与新消息，重新发送给 LLM
+用户: 顺便带上野餐垫
+      ↓ 先作废尚未发送的旧回复，并请求 AstrBot 协作式停止旧 Agent
+      ↓ 合并为“明天我们去爬山吧 顺便带上野餐垫”，重新发送给 LLM
 
 LLM:  好的！明天天气好的话，我们去爬山，也可以带上野餐垫~
 ```
 
-同一群里的其他普通群友会使用自己的防抖窗口，不会截断或合并 A 的消息：
+私聊硬抢占只处理已经被 AstrBot 正常唤醒的普通纯文字消息。群聊不会调用整个会话的 stop：同一群友继续补充时，只会将旧 token 对应的最终输出标记为不发送，再按顺序合并重答；其他群友使用自己的防抖窗口。
 
 ```
 A: 如果明天不下雨我们去爬山吧
       ↓ 发送给 LLM，等待回复中...
 
-B: 顺便带上野餐垫
+A: 顺便带上野餐垫
+      ↓ A 的旧最终输出被标记为不发送，但不会停止整个群会话
+      ↓ 后续使用 A 自己的合并内容重新回答
+
+B: 我也问一句
       ↓ 进入 B 自己的防抖窗口
-      ✅ 不截断 A 的回复，不合并 A 的缓存
+      ✅ 不作废 A 的回复，不合并 A 的缓存
 ```
 
 ### 场景 3：超时处理
@@ -202,9 +213,10 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 开启调试模式后，日志会输出详细信息：
 
 ```
-[防抖] 文本: '如果明天不下雨' | 完整概率: 0.2341 | 判定: 等待
-[防抖] 文本: '如果明天不下雨 我们去爬山' | 完整概率: 0.8762 | 判定: 发送
-[防抖] 完整发送: 如果明天不下雨 我们去爬山
+完整概率: 0.23 | 判定: 等待
+[Debounce] 多条消息合并直接发送（跳过判断）: 如果明天不下雨 我们去爬山
+[Debounce] 私聊请求已作废: key=<unified_msg_origin>, token=<request_token>
+[Debounce] 请求停止旧私聊 Agent: key=<unified_msg_origin>, token=<request_token>, stopped=1, retry=False
 ```
 
 ---
@@ -219,7 +231,9 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 **A**:
 1. 检查网络连接
-2. 手动下载模型文件放入 `models/` 目录
+2. 手动下载模型，并在 AstrBot 分配给本插件的数据目录中按下列结构放置：
+   - `models/<model_type>/model.onnx`
+   - `models/<model_type>/tokenizer/`
 3. 或切换到 `small` 模型（体积更小）
 
 ### Q3: 如何调整判断的严格程度？
@@ -234,9 +248,10 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 ### Q5: 什么是"取消回复"功能？
 
-**A**: 当用户在等待 LLM 回复时又发送新消息，插件会：
-- **启用时**：自动取消当前 LLM 回复，合并新消息后重新发送
-- **禁用时**：不取消回复，新消息会作为独立消息处理
+**A**: 当同一用户在旧回复最终发出前继续发送消息时：
+
+- **启用时**：已经正常唤醒的普通纯文字私聊会先作废旧 token，再请求协作式停止旧 Agent，并将连续内容合并重答；群聊只丢弃同一发送者的旧最终输出，不调用整个群会话的 stop。
+- **禁用时**：不主动取消旧回复，后续消息按 AstrBot 的 session lock 自然排队；若句子完整性防抖仍开启，未完整消息仍可能按原规则等待和合并。
 
 建议保持启用，以获得更好的对话体验。
 
@@ -244,30 +259,34 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 
 ## 🔄 取消消息机制详解
 
-当启用 `cancel_on_new_message` 时，插件会在 LLM 处理期间检测新消息，并智能取消过时的回复。
+当启用 `cancel_on_new_message` 时，插件会在 LLM 处理期间检测新消息，并智能取消过时的回复。AstrBot 4.18.2+ 的普通纯文字私聊会在 follow-up 捕获前请求停止旧 Agent；该抢占仅处理原本已被 AstrBot 唤醒、即将进入默认 Agent 的私聊，不能绕过私聊唤醒前缀。不支持该停止入口的旧版本会安全退回到 token 级响应丢弃。
 
 ### 核心钩子
 
 | 钩子 | 执行时机 | 作用 |
 |------|----------|------|
+| `event_message_type(PRIVATE_MESSAGE)` | 默认 Agent 与 follow-up 捕获之前 | 仅对已被 AstrBot 正常唤醒的普通纯文字私聊抢占旧请求、请求 AstrBot stop，并清理斜杠命令前的缓存 |
 | `on_waiting_llm_request` | session lock **之前** | 检测新消息到达；精确标记旧 LLM 请求 token 需丢弃；管理等待锁的消息队列 |
 | `on_llm_request` | session lock **之后** | 记录请求 token；启用 `sentence_debounce_enabled` 时执行 BERT 完整性判断并管理缓冲区 |
-| `on_llm_response` | LLM 响应返回后 | 按请求 token 精确检查是否需要丢弃响应 |
+| `on_llm_response` | LLM 响应返回后 | 高优先级清空作废响应，避免后续响应插件记录中断文本 |
+| `on_agent_done` / 低优先级响应回退 | Agent 完成后 | 再次清空中途被抢占的响应，并令核心跳过该回合的历史保存；旧版 AstrBot 使用响应末尾回退逻辑 |
+| `on_decorating_result` / `after_message_sent` | 其他输出插件处理后 / 最终发送后 | 在发送前再次拦截作废结果；流式已完成或工具已直发同一文本时就地收尾，其余正常结果在最终发送后释放状态和 buffer |
 
 ### Request Token 级丢弃
 
-当前实现不再使用粗粒度的 `session_id` 级丢弃标记，而是先计算防抖 key，再为每一次真正放行给 LLM 的请求生成唯一 token。私聊的防抖 key 是原 `session_id`；群聊的防抖 key 是 `session_id + sender_id`，也就是群内按发送者独立防抖。
+当前实现不再使用粗粒度的 `session_id` 级丢弃标记，而是先计算防抖 key，再为每一次真正放行给 LLM 的请求生成唯一 token。私聊的防抖 key 是 `unified_msg_origin`；群聊的防抖 key 是 `session_id + sender_id`，也就是群内按发送者独立防抖。
 
 ```
 token = "{debounce_key}:{msg_id}:{seq}"
 ```
 
-- `pending_llm_request_tokens`：记录每个防抖 key 当前正在等待响应的 token。
+- `pending_llm_request_tokens`：记录每个防抖 key 当前从生成到最终发送都仍活跃的 token。
 - `discard_llm_request_tokens`：记录需要丢弃响应的具体 token。
+- `private_request_states`：仅私聊使用，保存 token、旧事件、请求、已观察响应、阶段和抢占状态，覆盖 Agent 生成到最终发送的窗口。
 
-当 `cancel_on_new_message=true` 且同一防抖 key 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。旧响应返回时，只有 token 命中才清空；其他群友或后续请求的 token 不会误杀。
+当 `cancel_on_new_message=true` 且同一防抖 key 已有 pending token 时，新消息会把**旧 token**加入 `discard_llm_request_tokens`，而不会标记"这个 session 的下一条回复"。已正常唤醒的普通纯文字私聊还会先请求 AstrBot stop；旧响应、Agent 收尾、结果装饰和发送前检查都只处理命中的 token。其他群友或后续请求的 token 不会误杀。
 
-在群聊中，普通群友之间互不干扰：A 的回复还在生成时，A 继续补充会截断 A 自己的旧回复，并把 A 已缓存内容与新消息合并后重新交给模型；B 插话只进入 B 自己的防抖窗口，不会截断或合并 A 的内容。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
+在群聊中，普通群友之间互不干扰：A 的回复还在生成时，A 继续补充只会按 A 的 token 丢弃旧最终响应并合并重答；插件不会调用同一群会话的全局 stop。B 插话只进入 B 自己的防抖窗口，不会截断或合并 A 的内容。`qq_bypass_user_ids` 命中的白名单用户除外，白名单消息不会触发截断、缓存或合并。
 
 `sentence_debounce_enabled` 只控制句子完整性判断、等待、缓存和超时伪造事件。关闭它时，普通当前消息不会再因为完整性判断被等待或拦截；`cancel_on_new_message` 仍然按同一防抖 key 保持原有覆盖逻辑，包括取消仍在等待 session lock 的旧消息、标记旧请求 token，并在旧响应返回时丢弃旧回复。
 
@@ -295,9 +314,12 @@ token = "{debounce_key}:{msg_id}:{seq}"
 
 - **`true`（默认）**：
   - 同一防抖 key 的新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
-  - 同一防抖 key 已有 pending LLM 请求时，将旧请求的 token 标记为 discard。
-  - 群聊里普通群友按发送者独立防抖，跨用户插话不会截断旧回复，也不会合并上下文；白名单用户不会参与这套逻辑。
-  - 对流式输出或模型错误响应，已发送出去的内容无法撤回；取消旧回复主要作用于最终 LLMResponse 的非流式发送阶段。
+  - 已正常唤醒的普通纯文字私聊会在 follow-up 前将旧请求标记为 discard，并在支持的 AstrBot 上请求停止旧 Agent；无唤醒前缀的私聊不会仅因本插件而截断旧回复。被抢占回合不会写入 AstrBot 对话历史。
+  - 群聊里普通群友按发送者独立防抖，跨用户插话不会截断旧回复，也不会合并上下文；群聊不会使用全会话 stop，白名单用户不会参与这套逻辑。
+  - 图片、语音、文件、引用、空文本、主动/定时/Live 事件不进入私聊硬抢占。斜杠命令不触发抢占，并会清空命令前缓存。
+  - 平台 `event.send()` 已经开始或流式内容已经送出后无法撤回；非流式私聊会额外在发送前检查一次作废 token。
+  - 流式已经结束，或 `send_message_to_user` 已向当前会话直发与最终结果相同的纯文本时，插件会按“已经发送”释放 token 和 buffer，避免核心跳过重复发送后遗留状态。
+  - 异常的 `STREAMING_RESULT` 若没有 `async_stream`，AstrBot 会在调用装饰钩子前直接跳过；该非正常路径只能依靠长期兜底清理，不属于当前服务器关闭流式回复时的主路径。
 - **`false`**：
   - 不取消前一个正在等待 session lock 的消息。
   - 不因为 pending LLM 强制合并后续消息。
@@ -308,13 +330,17 @@ token = "{debounce_key}:{msg_id}:{seq}"
 
 | 状态集合 | 类型 | 作用 |
 |----------|------|------|
-| `buffers` | `Dict[debounce_key, MessageBuffer]` | 存储未完成的消息 |
+| `buffers` | `Dict[debounce_key, MessageBuffer]` | 存储未完成、待合并或等待最终发送确认的消息 |
 | `waiting_sessions` | `Set[debounce_key]` | 标记正在等待更多消息的防抖 key |
+| `waiting_msg_ids` | `Dict[debounce_key, msg_id]` | 记录仍在等待 session lock 的最新消息 |
+| `should_cancel_msg_ids` | `Set[msg_id]` | 记录获得锁后应缓存并停止的旧排队消息 |
 | `pending_llm_sessions` | `Set[debounce_key]` | 记录正在处理 LLM 的防抖 key |
-| `pending_llm_request_tokens` | `Dict[debounce_key, token]` | 记录当前正在等待响应的请求 token |
+| `pending_llm_request_tokens` | `Dict[debounce_key, token]` | 记录从 Agent 生成到最终发送仍活跃的最新请求 token |
+| `private_request_states` | `Dict[token, PrivateRequestState]` | 保存私聊请求的事件、请求、响应、阶段及抢占状态 |
 | `discard_llm_request_tokens` | `Set[token]` | 需要丢弃响应的具体 token |
 | `monitor_tasks` | `Dict[debounce_key, Task]` | 超时监控任务 |
 | `skip_debounce_msg_ids` | `Set[msg_id]` | 跳过防抖的伪造消息 ID |
+| 各 `*_timestamps` | `Dict[state_key, timestamp]` | 为异常路径遗留标记提供长期兜底清理 |
 
 ### QQ 白名单
 

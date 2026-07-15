@@ -41,7 +41,7 @@
         "type": "bool",
         "description": "LLM 回复前收到新消息时取消回复",
         "default": true,
-        "hint": "开启后，若同一用户在等待 LLM 回复时又发送消息，会按原逻辑取消/覆盖旧回复；可独立于句子完整性防抖使用"
+        "hint": "开启后，已被 AstrBot 正常唤醒的普通纯文字私聊会在旧回复发送前请求停止旧 Agent 并合并重答；旧版 AstrBot 会安全退回 token 丢弃。可独立于句子完整性防抖使用"
     },
     "qq_bypass_user_ids": {
         "type": "list",

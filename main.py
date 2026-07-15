@@ -6,6 +6,7 @@ AstrBot 消息防抖插件
 import os
 import time
 import asyncio
+from sys import maxsize
 from typing import Dict, Optional, Set
 from dataclasses import dataclass, field
 
@@ -14,10 +15,17 @@ import onnxruntime as ort
 from transformers import AutoTokenizer
 
 from astrbot.api.event import filter, AstrMessageEvent
+from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, register
 from astrbot.api.star import StarTools
 from astrbot.api.provider import ProviderRequest, LLMResponse
 from astrbot.api import logger, AstrBotConfig
+
+try:
+    from astrbot.core.utils.active_event_registry import active_event_registry
+except ImportError:
+    # AstrBot 旧版本没有该停止入口，后续逻辑会安全退回 token 丢弃。
+    active_event_registry = None
 
 
 @dataclass
@@ -45,6 +53,31 @@ class MessageBuffer:
         if timeout_seconds <= 0:
             return False
         return time.time() - self.last_update > timeout_seconds
+
+
+@dataclass
+class PrivateRequestState:
+    """私聊请求从生成到最终发送期间的精确状态。"""
+
+    token: str
+    debounce_key: str
+    event: AstrMessageEvent
+    request: ProviderRequest
+    response: Optional[LLMResponse] = None
+    phase: str = "running"
+    superseded: bool = False
+    history_suppressed: bool = False
+    stop_attempted: bool = False
+    stop_retry_needed: bool = False
+    stop_retry_done: bool = False
+    created_at: float = field(default_factory=time.time)
+
+
+class PrivateMessageWakeFilter(filter.CustomFilter):
+    """仅让本来会进入默认 Agent 的私聊参与抢占。"""
+
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        return bool(getattr(event, "is_at_or_wake_command", False))
 
 
 class SentenceClassifier:
@@ -131,6 +164,10 @@ class DebouncePlugin(Star):
         # 正在等待响应的 LLM 请求 token {debounce_key: request_token}
         self.pending_llm_request_tokens: Dict[str, str] = {}
         self.pending_llm_request_timestamps: Dict[str, float] = {}
+
+        # 私聊请求会跨越 Agent 生成、结果装饰和最终发送；token 用于精确关联全过程。
+        self.private_request_states: Dict[str, PrivateRequestState] = {}
+        self._supports_agent_done_hook = hasattr(filter, "on_agent_done")
 
         # 需要丢弃响应的具体请求 token 集合
         self.discard_llm_request_tokens: set = set()
@@ -273,7 +310,8 @@ class DebouncePlugin(Star):
         """获取防抖窗口 key：群聊按发送者隔离，私聊沿用 session。"""
         session_id = event.message_obj.session_id
         if event.is_private_chat():
-            return session_id
+            # unified_msg_origin 包含平台实例、消息类型和 session，避免跨平台 session_id 撞车。
+            return event.unified_msg_origin
 
         sender_id = event.get_sender_id()
         if not sender_id:
@@ -287,6 +325,164 @@ class DebouncePlugin(Star):
         if debounce_key not in self.buffers:
             self.buffers[debounce_key] = MessageBuffer()
         return self.buffers[debounce_key]
+
+    @staticmethod
+    def _has_automated_action(event: AstrMessageEvent) -> bool:
+        """主动、定时和 Live 等非普通用户事件不参与私聊抢占。"""
+        return bool(str(event.get_extra("action_type", "") or "").strip())
+
+    @staticmethod
+    def _is_slash_command(event: AstrMessageEvent) -> bool:
+        """使用适配器原始文本判断斜杠命令，避免唤醒阶段移除前缀后误判。"""
+        raw_text = getattr(event.message_obj, "message_str", "") or ""
+        return str(raw_text).lstrip().startswith("/")
+
+    def _is_private_hard_preempt_candidate(self, event: AstrMessageEvent) -> bool:
+        """判断是否属于首版可安全抢占的普通纯文字私聊。"""
+        if not event.is_private_chat() or self._has_automated_action(event):
+            return False
+
+        msg_id = event.message_obj.message_id
+        if msg_id in self.skip_debounce_msg_ids:
+            return False
+        if self._is_slash_command(event):
+            return False
+        if not event.message_str or not event.message_str.strip():
+            return False
+
+        components = getattr(event.message_obj, "message", None)
+        if components and not all(isinstance(component, Plain) for component in components):
+            return False
+        return True
+
+    def _clear_private_command_buffer(self, debounce_key: str) -> None:
+        """斜杠命令是聊天边界，不能把命令前的普通文本带入后续对话。"""
+        task = self.monitor_tasks.pop(debounce_key, None)
+        if task and not task.done():
+            task.cancel()
+        self.waiting_sessions.discard(debounce_key)
+        self.waiting_msg_ids.pop(debounce_key, None)
+        buffer = self.buffers.get(debounce_key)
+        if buffer:
+            buffer.clear()
+        logger.debug(f"[Debounce] 斜杠命令清理私聊合并缓存: key={debounce_key}")
+
+    @staticmethod
+    def _has_sendable_event_result(event: AstrMessageEvent) -> bool:
+        """判断装饰结束后的结果是否还会进入 AstrBot 的物理发送阶段。"""
+        result = event.get_result()
+        chain = getattr(result, "chain", None) if result is not None else None
+        if not chain:
+            return False
+
+        # 复用核心的真实判空规则，避免本插件与 RespondStage 对媒体组件的理解分叉。
+        try:
+            from astrbot.core.pipeline.respond.stage import RespondStage
+
+            validators = getattr(RespondStage, "_component_validators", {})
+        except (ImportError, AttributeError):
+            validators = {}
+
+        has_valid_component = False
+        normalized_chain = []
+        for component in chain:
+            if isinstance(component, Plain):
+                if getattr(component, "text", "").strip():
+                    normalized_chain.append(component)
+                validator = validators.get(type(component))
+                if callable(validator):
+                    try:
+                        has_valid_component = has_valid_component or bool(validator(component))
+                    except Exception:
+                        pass
+                continue
+
+            normalized_chain.append(component)
+            validator = validators.get(type(component))
+            if callable(validator):
+                try:
+                    has_valid_component = has_valid_component or bool(validator(component))
+                except Exception:
+                    pass
+
+        # 旧版缺少验证表时，至少保持纯文本结果可正常进入发送阶段。
+        if not validators:
+            has_valid_component = any(
+                isinstance(component, Plain) and getattr(component, "text", "").strip()
+                for component in normalized_chain
+            )
+
+        if not has_valid_component or not normalized_chain:
+            return False
+
+        # RespondStage 会在后续跳过只有 Reply/At 的消息链，发送后钩子不会被调用。
+        return not all(
+            component.__class__.__name__ in {"At", "Reply"}
+            for component in normalized_chain
+        )
+
+    @staticmethod
+    def _get_already_delivered_result_reason(event: AstrMessageEvent) -> Optional[str]:
+        """识别核心已经发送、因此不会再触发发送后钩子的结果。"""
+        result = event.get_result()
+        if result is None:
+            return None
+
+        result_content_type = getattr(result, "result_content_type", None)
+        if (
+            getattr(result_content_type, "name", "") == "STREAMING_FINISH"
+            or event.get_extra("_streaming_finished", False)
+        ):
+            return "streaming_already_finished"
+
+        sent_plain_texts = event.get_extra(
+            "_send_message_to_user_current_session_plain_texts",
+            [],
+        )
+        if not isinstance(sent_plain_texts, list):
+            return None
+
+        get_plain_text = getattr(result, "get_plain_text", None)
+        try:
+            if callable(get_plain_text):
+                result_plain_text = str(get_plain_text() or "").strip()
+            else:
+                result_plain_text = "".join(
+                    getattr(component, "text", "")
+                    for component in (getattr(result, "chain", None) or [])
+                    if isinstance(component, Plain)
+                ).strip()
+        except Exception:
+            return None
+
+        if not result_plain_text or result_plain_text not in sent_plain_texts:
+            return None
+
+        chain = getattr(result, "chain", None) or []
+        if not chain:
+            return None
+
+        try:
+            from astrbot.core.message.components import ComponentType
+
+            plain_result_types = {
+                ComponentType.Plain,
+                ComponentType.Reply,
+                ComponentType.At,
+            }
+            is_plain_result = all(
+                getattr(component, "type", None) in plain_result_types
+                for component in chain
+            )
+        except (ImportError, AttributeError):
+            is_plain_result = all(
+                component.__class__.__name__ in {"Plain", "Reply", "At"}
+                for component in chain
+            )
+
+        if is_plain_result:
+            return "direct_tool_result_already_sent"
+        return None
 
     def _is_sentence_debounce_enabled(self) -> bool:
         """是否启用句子完整性防抖等待。"""
@@ -392,6 +588,7 @@ class DebouncePlugin(Star):
     def _record_llm_request_token(
         self,
         event: AstrMessageEvent,
+        req: ProviderRequest,
         debounce_key: str,
         msg_id: str,
     ) -> str:
@@ -402,7 +599,139 @@ class DebouncePlugin(Star):
         self.pending_llm_request_tokens[debounce_key] = token
         self.pending_llm_request_timestamps[debounce_key] = time.time()
         self.pending_llm_sessions.add(debounce_key)
+        if event.is_private_chat():
+            self.private_request_states[token] = PrivateRequestState(
+                token=token,
+                debounce_key=debounce_key,
+                event=event,
+                request=req,
+            )
         return token
+
+    def _get_private_request_state(self, token: Optional[str]) -> Optional[PrivateRequestState]:
+        """获取 token 对应的私聊请求状态。"""
+        if not token:
+            return None
+        return self.private_request_states.get(token)
+
+    @staticmethod
+    def _clear_event_result(event: AstrMessageEvent) -> None:
+        """清空尚未发送的事件结果，但不停止当前事件传播。"""
+        result = event.get_result()
+        if result is None:
+            return
+        if getattr(result, "chain", None) is not None:
+            result.chain = []
+        if hasattr(result, "async_stream"):
+            result.async_stream = None
+
+    @staticmethod
+    def _suppress_private_history(state: PrivateRequestState) -> None:
+        """让 AstrBot 在 Agent 收尾时跳过被抢占回合的历史保存。"""
+        if state.history_suppressed:
+            return
+        state.request.conversation = None
+        state.history_suppressed = True
+
+    def _mark_private_request_superseded(self, state: PrivateRequestState) -> None:
+        """作废旧私聊请求；响应已生成时同时阻止其继续发送。"""
+        if not state.superseded:
+            state.superseded = True
+            self.discard_llm_request_tokens.add(state.token)
+            self.discard_llm_request_token_timestamps[state.token] = time.time()
+            logger.debug(
+                f"[Debounce] 私聊请求已作废: key={state.debounce_key}, token={state.token}"
+            )
+
+        if state.phase in {"response_ready", "decorating", "sent"}:
+            if state.response is not None:
+                self._discard_llm_response(state.event, state.response)
+            self._clear_event_result(state.event)
+            self._suppress_private_history(state)
+
+    def _attempt_private_agent_stop(
+        self,
+        state: PrivateRequestState,
+        new_event: AstrMessageEvent,
+        retry: bool = False,
+    ) -> None:
+        """请求 AstrBot 停止旧 Agent；失败时保留 token 丢弃作为降级。"""
+        if retry:
+            if not state.stop_retry_needed or state.stop_retry_done:
+                return
+            state.stop_retry_done = True
+        else:
+            if state.stop_attempted:
+                return
+            state.stop_attempted = True
+
+        registry_method = getattr(active_event_registry, "request_agent_stop_all", None)
+        if not callable(registry_method):
+            state.stop_retry_needed = False
+            logger.debug(
+                f"[Debounce] 当前 AstrBot 不支持 Agent stop，退回响应丢弃: token={state.token}"
+            )
+            return
+
+        try:
+            stopped_count = registry_method(
+                new_event.unified_msg_origin,
+                exclude=new_event,
+            )
+            state.stop_retry_needed = stopped_count == 0 and not state.stop_retry_done
+            logger.debug(
+                f"[Debounce] 请求停止旧私聊 Agent: key={state.debounce_key}, "
+                f"token={state.token}, stopped={stopped_count}, retry={retry}"
+            )
+        except Exception as e:
+            state.stop_retry_needed = not state.stop_retry_done
+            logger.warning(
+                f"[Debounce] 请求停止旧私聊 Agent 失败，退回响应丢弃: "
+                f"token={state.token}, error={type(e).__name__}"
+            )
+
+    def _preempt_private_request(
+        self,
+        event: AstrMessageEvent,
+        retry: bool = False,
+    ) -> bool:
+        """按私聊 key 精确作废旧请求，并请求其 Agent 停止。"""
+        debounce_key = self._get_debounce_key(event)
+        token = self.pending_llm_request_tokens.get(debounce_key)
+        state = self._get_private_request_state(token)
+        if state is None or state.event is event:
+            return False
+
+        self._mark_private_request_superseded(state)
+        self._attempt_private_agent_stop(state, event, retry=retry)
+        return True
+
+    def _finalize_private_request(
+        self,
+        token: str,
+        clear_buffer: bool,
+        reason: str,
+    ) -> None:
+        """仅在 token 仍是该 key 当前请求时收尾私聊状态。"""
+        state = self.private_request_states.pop(token, None)
+        if state is None:
+            return
+
+        debounce_key = state.debounce_key
+        is_current = self.pending_llm_request_tokens.get(debounce_key) == token
+        if is_current:
+            self.pending_llm_request_tokens.pop(debounce_key, None)
+            self.pending_llm_request_timestamps.pop(debounce_key, None)
+            self.pending_llm_sessions.discard(debounce_key)
+            if clear_buffer and debounce_key in self.buffers and debounce_key not in self.waiting_sessions:
+                self.buffers[debounce_key].clear()
+
+        self.discard_llm_request_tokens.discard(token)
+        self.discard_llm_request_token_timestamps.pop(token, None)
+        logger.debug(
+            f"[Debounce] 私聊请求收尾: key={debounce_key}, token={token}, "
+            f"current={is_current}, clear_buffer={clear_buffer}, reason={reason}"
+        )
 
     def _discard_llm_response(
         self,
@@ -431,6 +760,28 @@ class DebouncePlugin(Star):
         if getattr(resp, "tools_call_extra_content", None) is not None:
             resp.tools_call_extra_content = {}
 
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=maxsize - 2)
+    @filter.custom_filter(PrivateMessageWakeFilter, priority=maxsize - 2)
+    async def on_private_message_preempt(self, event: AstrMessageEvent) -> None:
+        """在 Agent follow-up 捕获前，为普通纯文字私聊抢占旧请求。"""
+        if self._terminating or not self.config.get("enabled", True):
+            return
+        if self.config.get("usage_scope", "both") == "group":
+            return
+        if self._has_automated_action(event):
+            return
+
+        debounce_key = self._get_debounce_key(event)
+        if self._is_slash_command(event):
+            self._clear_private_command_buffer(debounce_key)
+            return
+        if not self.cancel_on_new_message:
+            return
+        if not self._is_private_hard_preempt_candidate(event):
+            return
+
+        self._preempt_private_request(event)
+
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
         """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
@@ -439,6 +790,9 @@ class DebouncePlugin(Star):
 
         # 检查是否启用
         if not self.config.get("enabled", True):
+            return
+
+        if self._has_automated_action(event):
             return
 
         # 检查使用场景
@@ -452,6 +806,10 @@ class DebouncePlugin(Star):
         session_id = event.message_obj.session_id
         debounce_key = self._get_debounce_key(event)
         msg_id = event.message_obj.message_id
+
+        if is_private and self._is_slash_command(event):
+            self._clear_private_command_buffer(debounce_key)
+            return
 
         # QQ 群聊白名单直接跳过
         if self._is_qq_bypass(event):
@@ -504,13 +862,21 @@ class DebouncePlugin(Star):
         if debounce_key in self.pending_llm_request_tokens:
             old_token = self.pending_llm_request_tokens[debounce_key]
             if self.cancel_on_new_message:
-                self.discard_llm_request_tokens.add(old_token)
-                self.discard_llm_request_token_timestamps[old_token] = time.time()
-                logger.debug(
-                    f"[Debounce] 新消息到达，标记旧LLM请求需要丢弃: "
-                    f"session={session_id}, key={debounce_key}, old_token={old_token}, "
-                    f"new_msg_id={msg_id}, new_sender_id={event.get_sender_id()}"
-                )
+                if is_private and self._is_private_hard_preempt_candidate(event):
+                    # 早期消息处理器已做过首次尝试；此处仅在需要时补一次 stop。
+                    state = self._get_private_request_state(old_token)
+                    retry = bool(state and state.superseded)
+                    if not self._preempt_private_request(event, retry=retry):
+                        self.discard_llm_request_tokens.add(old_token)
+                        self.discard_llm_request_token_timestamps[old_token] = time.time()
+                else:
+                    self.discard_llm_request_tokens.add(old_token)
+                    self.discard_llm_request_token_timestamps[old_token] = time.time()
+                    logger.debug(
+                        f"[Debounce] 新消息到达，标记旧LLM请求需要丢弃: "
+                        f"session={session_id}, key={debounce_key}, old_token={old_token}, "
+                        f"new_msg_id={msg_id}, new_sender_id={event.get_sender_id()}"
+                    )
             else:
                 logger.debug(
                     f"[Debounce] cancel_on_new_message 已关闭，不丢弃旧LLM请求: "
@@ -527,6 +893,9 @@ class DebouncePlugin(Star):
         if not self.config.get("enabled", True):
             return
 
+        if self._has_automated_action(event):
+            return
+
         # 检查使用场景
         usage_scope = self.config.get("usage_scope", "both")
         is_private = event.is_private_chat()
@@ -539,6 +908,10 @@ class DebouncePlugin(Star):
         debounce_key = self._get_debounce_key(event)
         message_text = event.message_str.strip()
         msg_id = event.message_obj.message_id
+
+        if is_private and self._is_slash_command(event):
+            self._clear_private_command_buffer(debounce_key)
+            return
 
         # QQ 群聊白名单直接跳过
         if self._is_qq_bypass(event):
@@ -593,7 +966,7 @@ class DebouncePlugin(Star):
             if msg_id in self.skip_debounce_msg_ids:
                 self.skip_debounce_msg_ids.remove(msg_id)
                 self.skip_debounce_msg_timestamps.pop(msg_id, None)
-                self._record_llm_request_token(event, debounce_key, msg_id)
+                self._record_llm_request_token(event, req, debounce_key, msg_id)
                 logger.debug(
                     f"[Debounce] 句子完整性防抖已关闭，伪造消息直接通过: "
                     f"session={session_id}, key={debounce_key}, "
@@ -613,7 +986,7 @@ class DebouncePlugin(Star):
             if should_merge and len(buffer.messages) > 1:
                 req.prompt = buffer.get_full_text()
                 logger.debug(f"[Debounce] 句子完整性防抖已关闭，合并消息直接发送: {req.prompt}")
-            self._record_llm_request_token(event, debounce_key, msg_id)
+            self._record_llm_request_token(event, req, debounce_key, msg_id)
             logger.debug(
                 f"[Debounce] 句子完整性防抖已关闭，当前消息直接进入 LLM: "
                 f"session={session_id}, key={debounce_key}, "
@@ -643,7 +1016,7 @@ class DebouncePlugin(Star):
             self.skip_debounce_msg_ids.remove(msg_id)
             self.skip_debounce_msg_timestamps.pop(msg_id, None)
             # 记录本次 LLM 请求 token
-            self._record_llm_request_token(event, debounce_key, msg_id)
+            self._record_llm_request_token(event, req, debounce_key, msg_id)
             logger.debug(
                 f"[Debounce] 伪造消息直接通过: "
                 f"session={session_id}, key={debounce_key}, token={event.get_extra('_debounce_request_token')}"
@@ -690,7 +1063,7 @@ class DebouncePlugin(Star):
                 # 旧 LLM 响应到达时会通过具体 token 判断是否丢弃
 
                 # 标记该防抖 key 正在处理新的 LLM 请求
-                self._record_llm_request_token(event, debounce_key, msg_id)
+                self._record_llm_request_token(event, req, debounce_key, msg_id)
                 return
 
             # 只有一条消息，需要判断完整性
@@ -715,7 +1088,7 @@ class DebouncePlugin(Star):
                 # 注意：不清空buffer！等LLM成功响应后再清空
 
                 # 标记该防抖 key 正在处理新的 LLM 请求
-                self._record_llm_request_token(event, debounce_key, msg_id)
+                self._record_llm_request_token(event, req, debounce_key, msg_id)
                 return  # 让这条消息正常发送
             else:
                 # 还是不完整，阻止当前消息
@@ -746,7 +1119,7 @@ class DebouncePlugin(Star):
         if is_complete:
             # 完整，让消息通过（不清空buffer,等LLM响应后清空）
             # 标记该防抖 key 正在处理 LLM 请求
-            self._record_llm_request_token(event, debounce_key, msg_id)
+            self._record_llm_request_token(event, req, debounce_key, msg_id)
             return
         else:
             # 不完整，阻止发送，启动监控任务
@@ -757,13 +1130,16 @@ class DebouncePlugin(Star):
             self._ensure_monitor_task(debounce_key, timeout_seconds)
             return
 
-    @filter.on_llm_response()
+    @filter.on_llm_response(priority=maxsize - 2)
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
-        """LLM 响应后的钩子 - 用于丢弃过时的响应"""
+        """高优先级处理响应，先让其他插件看不到已经作废的旧回复。"""
         if self._terminating:
             return
 
         if not self.config.get("enabled", True):
+            return
+
+        if self._has_automated_action(event):
             return
 
         # 检查使用场景
@@ -789,6 +1165,20 @@ class DebouncePlugin(Star):
 
         current_pending_token = self.pending_llm_request_tokens.get(debounce_key)
         response_is_current = token is not None and current_pending_token == token
+
+        # 私聊请求必须保留到最终发送后，才能覆盖结果装饰和发送前的竞态窗口。
+        if is_private:
+            state = self._get_private_request_state(token)
+            if state is not None:
+                state.response = resp
+                state.phase = "response_ready"
+                if state.superseded:
+                    logger.debug(
+                        f"[Debounce] 已丢弃被新私聊抢占的 LLM 回复: "
+                        f"key={debounce_key}, token={token}"
+                    )
+                    self._discard_llm_response(event, resp)
+                return
 
         # 检查是否需要丢弃这个回复（精确匹配请求 token）
         if token and token in self.discard_llm_request_tokens:
@@ -845,6 +1235,109 @@ class DebouncePlugin(Star):
             self.pending_llm_sessions.discard(debounce_key)
             self.pending_llm_request_timestamps.pop(debounce_key, None)
 
+    @filter.on_llm_response(priority=-maxsize)
+    async def on_llm_response_history_fallback(
+        self,
+        event: AstrMessageEvent,
+        resp: LLMResponse,
+    ) -> None:
+        """旧 AstrBot 没有 on_agent_done 时，在响应末尾阻止抢占回合写历史。"""
+        if self._terminating or self._supports_agent_done_hook:
+            return
+        if not self.config.get("enabled", True) or self._has_automated_action(event):
+            return
+
+        token = event.get_extra("_debounce_request_token")
+        state = self._get_private_request_state(token)
+        if state and state.superseded:
+            self._discard_llm_response(event, resp)
+            self._suppress_private_history(state)
+            self._finalize_private_request(token, clear_buffer=False, reason="legacy_response")
+
+    if hasattr(filter, "on_agent_done"):
+
+        @filter.on_agent_done(priority=-maxsize)
+        async def on_agent_done_history(
+            self,
+            event: AstrMessageEvent,
+            run_context,
+            resp: LLMResponse,
+        ) -> None:
+            """Agent 已经结束后再切断 conversation，避免影响运行中的上下文插件。"""
+            if self._terminating or not self.config.get("enabled", True):
+                return
+            if self._has_automated_action(event):
+                return
+
+            token = event.get_extra("_debounce_request_token")
+            state = self._get_private_request_state(token)
+            if state and state.superseded:
+                self._discard_llm_response(event, resp)
+                self._suppress_private_history(state)
+                self._finalize_private_request(token, clear_buffer=False, reason="agent_done")
+
+    @filter.on_decorating_result(priority=-maxsize)
+    async def on_decorating_result(self, event: AstrMessageEvent) -> None:
+        """在其他输出插件完成后，最后一次拦截已作废的私聊结果。"""
+        if self._terminating or not self.config.get("enabled", True):
+            return
+        if self._has_automated_action(event):
+            return
+
+        token = event.get_extra("_debounce_request_token")
+        state = self._get_private_request_state(token)
+        if state is None:
+            return
+
+        state.phase = "decorating"
+        if state.superseded:
+            self._clear_event_result(event)
+            self._suppress_private_history(state)
+            logger.debug(
+                f"[Debounce] 发送前拦截已作废私聊结果: "
+                f"key={state.debounce_key}, token={token}"
+            )
+            # 结果已清空，AstrBot 会提前结束响应阶段，不会再触发 after_message_sent。
+            self._finalize_private_request(
+                token,
+                clear_buffer=False,
+                reason="discarded_before_send",
+            )
+        elif delivered_reason := self._get_already_delivered_result_reason(event):
+            # 流式完成或 send_message_to_user 已经物理发送了同一最终文本；
+            # 核心会跳过重复发送，也不会触发 after_message_sent。
+            self._finalize_private_request(
+                token,
+                clear_buffer=True,
+                reason=delivered_reason,
+            )
+        elif not self._has_sendable_event_result(event):
+            # 其他输出插件可能主动清空结果；未物理发送的请求不能清 buffer，
+            # 但必须释放 token，避免后续普通消息误以为旧 Agent 仍在运行。
+            self._finalize_private_request(
+                token,
+                clear_buffer=False,
+                reason="empty_decorated_result",
+            )
+
+    @filter.after_message_sent(priority=-maxsize)
+    async def on_after_message_sent(self, event: AstrMessageEvent) -> None:
+        """只有最终发送阶段结束后才释放正常私聊的 buffer 与 pending 状态。"""
+        if self._terminating or self._has_automated_action(event):
+            return
+
+        token = event.get_extra("_debounce_request_token")
+        state = self._get_private_request_state(token)
+        if state is None:
+            return
+
+        state.phase = "sent"
+        self._finalize_private_request(
+            token,
+            clear_buffer=not state.superseded,
+            reason="after_message_sent",
+        )
+
     async def _timeout_checker(self):
         """后台任务：定期清理过期的缓冲区"""
         while True:
@@ -876,10 +1369,30 @@ class DebouncePlugin(Star):
                 if now - created_at > self.STALE_MARKER_TTL_SECONDS
             ]
             for debounce_key in stale_pending_keys:
-                self.pending_llm_request_tokens.pop(debounce_key, None)
-                self.pending_llm_request_timestamps.pop(debounce_key, None)
-                self.pending_llm_sessions.discard(debounce_key)
+                token = self.pending_llm_request_tokens.get(debounce_key)
+                if token and token in self.private_request_states:
+                    self._finalize_private_request(
+                        token,
+                        clear_buffer=False,
+                        reason="stale_pending",
+                    )
+                else:
+                    self.pending_llm_request_tokens.pop(debounce_key, None)
+                    self.pending_llm_request_timestamps.pop(debounce_key, None)
+                    self.pending_llm_sessions.discard(debounce_key)
                 logger.debug(f"[防抖] 清理长期未响应的 pending LLM 状态: {debounce_key}")
+
+            stale_private_tokens = [
+                token
+                for token, state in self.private_request_states.items()
+                if now - state.created_at > self.STALE_MARKER_TTL_SECONDS
+            ]
+            for token in stale_private_tokens:
+                self._finalize_private_request(
+                    token,
+                    clear_buffer=False,
+                    reason="stale_private_state",
+                )
 
             self._purge_stale_markers(
                 self.discard_llm_request_tokens,
@@ -901,6 +1414,11 @@ class DebouncePlugin(Star):
         """插件卸载时的清理"""
         self._terminating = True
 
+        # 卸载可能早于旧 Agent 的 on_agent_done；先阻止已作废请求反写历史。
+        for state in self.private_request_states.values():
+            if state.superseded:
+                self._suppress_private_history(state)
+
         if self._timeout_task:
             self._timeout_task.cancel()
             try:
@@ -918,6 +1436,7 @@ class DebouncePlugin(Star):
         self.pending_llm_sessions.clear()
         self.pending_llm_request_tokens.clear()
         self.pending_llm_request_timestamps.clear()
+        self.private_request_states.clear()
         self.discard_llm_request_tokens.clear()
         self.discard_llm_request_token_timestamps.clear()
         self.skip_debounce_msg_ids.clear()
