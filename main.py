@@ -6,7 +6,13 @@ AstrBot 消息防抖插件
 import os
 import time
 import asyncio
+from collections import deque
+from contextlib import aclosing
+from contextvars import ContextVar
+from copy import copy
+from functools import wraps
 from sys import maxsize
+from weakref import ref
 from typing import Dict, Optional, Set
 from dataclasses import dataclass, field
 
@@ -20,6 +26,11 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api.star import StarTools
 from astrbot.api.provider import ProviderRequest, LLMResponse
 from astrbot.api import logger, AstrBotConfig
+
+try:
+    from astrbot.core.platform.astr_message_event import streaming_response_event
+except ImportError:
+    streaming_response_event = None
 
 try:
     from astrbot.core.utils.active_event_registry import active_event_registry
@@ -71,6 +82,98 @@ class PrivateRequestState:
     stop_retry_needed: bool = False
     stop_retry_done: bool = False
     created_at: float = field(default_factory=time.time)
+
+
+_presented_reply = ContextVar("debounce_presented_reply", default=None)
+_onebot_stream_text = ContextVar("debounce_onebot_stream_text", default=None)
+_webchat_stream = ContextVar("debounce_webchat_stream", default=None)
+
+
+class OneBotStreamText:
+    """按输入顺序核对已发送文本；宿主改写导致对不上时停止认领。"""
+
+    def __init__(self):
+        self.pending: deque[tuple[str, bool]] = deque()
+        self.valid = True
+        self.reply_seen = False
+
+    async def observe(self, generator):
+        async for chain in generator:
+            parts = getattr(chain, "chain", ())
+            is_reply = getattr(chain, "type", None) is None
+            self.reply_seen |= bool(parts) and is_reply
+            if self.valid:
+                for part in parts:
+                    if isinstance(part, Plain) and part.text:
+                        self.pending.append((part.text, is_reply))
+            yield chain
+
+    def take_delivered_reply(self, sent: str) -> str:
+        if not self.valid or not sent:
+            return ""
+        reply = []
+        consumed = 0
+        while self.pending and consumed < len(sent):
+            source, is_reply = self.pending.popleft()
+            if consumed == 0 and not sent[0].isspace():
+                source = source.lstrip()
+            size = min(len(source), len(sent) - consumed)
+            if not sent.startswith(source[:size], consumed):
+                break
+            if is_reply:
+                reply.append(source[:size])
+            consumed += size
+            if size < len(source):
+                self.pending.appendleft((source[size:], is_reply))
+        if consumed == len(sent):
+            return "".join(reply)
+        self.pending.clear()
+        self.valid = False
+        return ""
+
+
+@dataclass
+class NativeReplyReceipt:
+    message: object
+    event_id: str | None
+    saved_event_id: str | None = None
+    succeeded: int = 0
+    failed: bool = False
+    delivered: bool = False
+    parts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HistoryRequestState:
+    """事件宿主的请求身份，用于排除未展示回复而保留真实动作。"""
+
+    token: str
+    event: AstrMessageEvent
+    request: ProviderRequest
+    superseded: bool = False
+    delivered: bool = False
+    send_original: object = None
+    send_wrapper: object = None
+    stream_original: object = None
+    stream_wrapper: object = None
+    stream_active: bool = False
+    stream_sent: bool = False
+    split_tail_output: object = None
+    split_tail_failed: bool = False
+    segment_task: asyncio.Task | None = None
+    runner_task: asyncio.Task | None = None
+    owner_ref: object = None
+    history_settled: bool = False
+    original_response: Optional[LLMResponse] = None
+    saved_writer: object = None
+    streamed_parts: list[str] = field(default_factory=list)
+    native_replies: dict[str, NativeReplyReceipt] = field(default_factory=dict)
+    buffered_reply: NativeReplyReceipt | None = None
+    buffered_ids: tuple[str, ...] = ()
+    base_seq: int = 0
+    buffer_prefix: tuple | None = None
+    base_user_ids: set[str] | None = None
+    delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
 class PrivateMessageWakeFilter(filter.CustomFilter):
@@ -125,6 +228,13 @@ class SentenceClassifier:
 
 
 class DebouncePlugin(Star):
+    _history_active = None
+    _history_originals = {}
+    _history_draining: set[int] = set()
+    _history_runner_cls = None
+    _history_runner_original = None
+    _history_runner_wrapper = None
+
     # 消息/token 标记是跨 LLM 慢响应和 session lock 排队使用的凭据，不能按防抖超时时间短期清理。
     # 正常路径会在命中时删除；这里仅兜底清理异常丢失事件造成的长期残留。
     STALE_MARKER_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -167,6 +277,8 @@ class DebouncePlugin(Star):
 
         # 私聊请求会跨越 Agent 生成、结果装饰和最终发送；token 用于精确关联全过程。
         self.private_request_states: Dict[str, PrivateRequestState] = {}
+        self._history_states: Dict[str, HistoryRequestState] = {}
+        self._history_request_timestamps: Dict[str, float] = {}
         self._supports_agent_done_hook = hasattr(filter, "on_agent_done")
 
         # 需要丢弃响应的具体请求 token 集合
@@ -316,9 +428,9 @@ class DebouncePlugin(Star):
         sender_id = event.get_sender_id()
         if not sender_id:
             logger.debug(f"[Debounce] 群聊消息缺少 sender_id，退回 session 级防抖: {session_id}")
-            return session_id
+            return event.unified_msg_origin
 
-        return f"{session_id}:{sender_id}"
+        return f"{event.unified_msg_origin}:{sender_id}"
 
     def _get_buffer(self, debounce_key: str) -> MessageBuffer:
         """获取或创建消息缓冲区"""
@@ -585,6 +697,572 @@ class DebouncePlugin(Star):
         self._llm_request_seq += 1
         return f"{debounce_key}:{msg_id}:{self._llm_request_seq}"
 
+    def _install_history_patches(self) -> None:
+        """在事件宿主中按请求身份隐藏未送达回复，旧宿主保持原逻辑。"""
+        cls = type(self)
+        if cls._history_active is self:
+            return
+        if cls._history_active is not None:
+            cls._history_active._restore_history_patches()
+        try:
+            from astrbot.core.astr_agent_runtime import history, session
+        except ImportError:
+            history = session = None
+        targets = [(history, "save_agent_history"), (session, "save_agent_history")]
+        if history is None:
+            try:
+                from astrbot.core.pipeline.process_stage.method.agent_sub_stages.internal import InternalAgentSubStage
+            except ImportError:
+                pass
+            else:
+                targets.append((InternalAgentSubStage, "_save_to_history"))
+        def wrap(original):
+            @wraps(original)
+            async def save(*args, **kwargs):
+                request = kwargs.get("req", args[2] if len(args) > 2 else None)
+                state = getattr(request, "_debounce_history_state", None)
+                owner_ref = getattr(state, "owner_ref", None)
+                owner = owner_ref() if callable(owner_ref) else None
+                if (
+                    isinstance(owner, cls)
+                    and save._debounce_history_active
+                    and state is owner._history_states.get(state.token)
+                ):
+                    saved = await owner._process_superseded_history(original, *args, **kwargs)
+                    if saved and state.buffer_prefix and state.base_user_ids is not None:
+                        writer = kwargs.get("writer")
+                        anchor = getattr(request, "_debounce_initial_user", None)
+                        if (anchor is not None and not getattr(anchor, "_no_save", False)
+                                and any(entry["message"].get("role") == "user" and entry["id"] not in state.base_user_ids
+                                        for entry in getattr(writer, "_committed_entries", ()))):
+                            buffer, batch, size = state.buffer_prefix
+                            if buffer.messages is batch:
+                                buffer.messages = batch[size:]
+                        state.buffer_prefix = state.base_user_ids = None
+                    return saved
+                return await original(*args, **kwargs)
+
+            save._debounce_history_patch = True
+            save._debounce_history_active = True
+            return save
+
+        if not cls._history_originals:
+            for owner, name in targets:
+                original = getattr(owner, name, None)
+                if callable(original):
+                    wrapper = wrap(original)
+                    setattr(owner, name, wrapper)
+                    cls._history_originals[(owner, name)] = (original, wrapper)
+            if history is not None:
+                cls._install_native_receipts()
+
+        try:
+            from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+            original_reset = ToolLoopAgentRunner.reset
+
+            async def reset(runner, *args, **kwargs):
+                request = kwargs.get("request", args[1] if len(args) > 1 else None)
+                contexts = getattr(request, "contexts", None)
+                count = len(contexts) if isinstance(contexts, list) else None
+                state = getattr(request, "_debounce_history_state", None)
+                writer = getattr(kwargs.get("conversation_event_sink"), "__self__", None)
+                if state is not None:
+                    state.base_seq = getattr(writer, "head_seq", 0)
+                    if state.buffer_prefix and hasattr(writer, "_committed_entries"):
+                        state.base_user_ids = {
+                            item["id"] for item in writer._committed_entries
+                            if item["message"].get("role") == "user"
+                        }
+                    state.runner_task = asyncio.current_task()
+                result = await original_reset(runner, *args, **kwargs)
+                if type(self)._history_active is self and count is not None:
+                    messages = getattr(getattr(runner, "run_context", None), "messages", None)
+                    if isinstance(messages, list):
+                        system = int(bool(getattr(request, "system_prompt", None)))
+                        index = system + count
+                        created = (
+                            getattr(request, "prompt", None) is not None
+                            or getattr(request, "image_urls", None)
+                            or getattr(request, "audio_urls", None)
+                            or getattr(request, "extra_user_content_parts", None)
+                        )
+                        if created and len(messages) == index + 1 and messages[index].role == "user":
+                            request._debounce_initial_user = messages[index]
+                            request._debounce_runner_ref = ref(runner)
+                return result
+
+            ToolLoopAgentRunner.reset = reset
+            cls._history_runner_cls = ToolLoopAgentRunner
+            cls._history_runner_original = original_reset
+            cls._history_runner_wrapper = reset
+        except ImportError:
+            pass
+        cls._history_active = self
+
+    @classmethod
+    def _install_native_receipts(cls) -> None:
+        from astrbot.core.agent.events import TurnStatus
+        from astrbot.core.agent.output import ReasoningOutput
+        from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+        from astrbot.core.agent.runtime import AgentTurn
+
+        append = getattr(ToolLoopAgentRunner, "_append_context_messages", None)
+        events = getattr(AgentTurn, "events", None)
+        if not callable(append) or not callable(events):
+            return
+
+        @wraps(append)
+        async def append_messages(runner, messages, *, record_response=False):
+            state = getattr(getattr(runner, "req", None), "_debounce_history_state", None)
+            if append_messages._debounce_history_active and state is not None and record_response:
+                output_id = getattr(runner, "_message_id", None)
+                draft = getattr(runner, "_pending_assistant_event", None)
+                if output_id is not None and len(messages) == 1:
+                    message = messages[0]
+                    if message.role == "assistant" and not getattr(message, "tool_calls", None):
+                        state.native_replies[output_id] = NativeReplyReceipt(message, getattr(draft, "event_id", None))
+            return await append(runner, messages, record_response=record_response)
+
+        @wraps(events)
+        async def present(turn):
+            event = turn.input.event
+            visible_ids = {}
+            async with aclosing(events(turn)) as journal:
+                async for item in journal:
+                    payload = item.payload
+                    token = None
+                    if present._debounce_history_active:
+                        if payload.type == "message.completed":
+                            if any(not isinstance(part, ReasoningOutput) for part in payload.content):
+                                visible_ids.setdefault(payload.message_id, None)
+                            token = _presented_reply.set((event, payload.message_id))
+                        elif payload.type == "turn.finished":
+                            owner = cls._history_active
+                            if owner is not None:
+                                owner._finish_presentation(event, tuple(visible_ids))
+                            if payload.result.status == TurnStatus.COMPLETED:
+                                token = _presented_reply.set((event, tuple(visible_ids)))
+                    try:
+                        yield item
+                    finally:
+                        if token is not None:
+                            try:
+                                _presented_reply.reset(token)
+                            except ValueError:
+                                pass
+
+        for host, name, original, wrapper in (
+            (ToolLoopAgentRunner, "_append_context_messages", append, append_messages),
+            (AgentTurn, "events", events, present),
+        ):
+            wrapper._debounce_history_active = True
+            setattr(host, name, wrapper)
+            cls._history_originals[(host, name)] = (original, wrapper)
+
+    @staticmethod
+    def _native_receipt(state: HistoryRequestState) -> NativeReplyReceipt | None:
+        output = _presented_reply.get()
+        if output is None or output[0] is not state.event:
+            return None
+        identity = output[1]
+        if isinstance(identity, str):
+            return state.native_replies.get(identity)
+        members = tuple(item for item in identity if item in state.native_replies)
+        if not members:
+            return None
+        if members != state.buffered_ids:
+            state.buffered_ids = members
+            state.buffered_reply = NativeReplyReceipt(None, None)
+        return state.buffered_reply
+
+    def _restore_history_patches(self) -> None:
+        cls = type(self)
+        if cls._history_active not in (None, self):
+            return
+        if cls._history_runner_cls is not None and cls._history_runner_original is not None:
+            if cls._history_runner_cls.reset is cls._history_runner_wrapper:
+                cls._history_runner_cls.reset = cls._history_runner_original
+        cls._history_runner_cls = None
+        cls._history_runner_original = None
+        cls._history_runner_wrapper = None
+        cls._history_active = None
+        cls._restore_idle_history_savers()
+
+    @classmethod
+    def _restore_idle_history_savers(cls) -> None:
+        if cls._history_active is not None or cls._history_draining:
+            return
+        for (owner, name), (original, wrapper) in cls._history_originals.items():
+            wrapper._debounce_history_active = False
+            if getattr(owner, name, None) is wrapper:
+                setattr(owner, name, original)
+        cls._history_originals = {}
+
+    @staticmethod
+    def _record_saved_reply_id(state: HistoryRequestState, writer, before, head_seq) -> None:
+        after = getattr(writer, "_committed_entries", None)
+        if not before or not after or len(before) != len(after) or writer.head_seq == head_seq:
+            return
+        old, new = before[-1], after[-1]
+        if old["id"] == new["id"] or before[:-1] != after[:-1]:
+            return
+        if {k: v for k, v in old["message"].items() if k != "content"} != {
+            k: v for k, v in new["message"].items() if k != "content"
+        }:
+            return
+        for receipt in state.native_replies.values():
+            if old["id"] == (receipt.saved_event_id or receipt.event_id):
+                receipt.saved_event_id = new["id"]
+                return
+
+    async def _process_superseded_history(self, original, *args, **kwargs):
+        request = kwargs.get("req", args[2] if len(args) > 2 else None)
+        state = getattr(request, "_debounce_history_state", None)
+        messages = kwargs.get("all_messages", args[4] if len(args) > 4 else None)
+        anchor = getattr(request, "_debounce_initial_user", None)
+        if state is None:
+            return await original(*args, **kwargs)
+        writer = kwargs.get("writer")
+        if not state.superseded or state.delivered or not isinstance(messages, list) or anchor is None:
+            before = getattr(writer, "_committed_entries", None)
+            head_seq = getattr(writer, "head_seq", None)
+            saved = await original(*args, **kwargs)
+            if saved and writer is not None and not state.delivered:
+                self._record_saved_reply_id(state, writer, before, head_seq)
+                state.saved_writer = writer
+                if state.superseded:
+                    await self._exclude_saved_reply(state)
+            elif state.delivered:
+                self._forget_history_state(state.token)
+            return saved
+        runner = getattr(request, "_debounce_runner_ref", lambda: None)()
+        source = getattr(getattr(runner, "run_context", None), "messages", messages)
+        index = next((i for i, message in enumerate(source) if message is anchor), None)
+        if index is None:
+            return await original(*args, **kwargs)
+        async with state.delivery_lock:
+            delivered = state.delivered
+            delivered_messages = {id(reply.message) for reply in state.native_replies.values() if reply.delivered}
+            partial_messages = {
+                id(reply.message): "".join(reply.parts)
+                for reply in state.native_replies.values() if not reply.delivered and reply.parts
+            }
+            streamed_text = "".join(state.streamed_parts)
+        if delivered:
+            return await original(*args, **kwargs)
+        candidates = {
+            id(message) for message in source[index + 1:]
+            if getattr(message, "role", None) == "assistant" and not getattr(message, "tool_calls", None)
+            and id(message) not in delivered_messages
+        }
+        from astrbot.core.agent.message import Message
+
+        filtered = []
+        for message in messages:
+            identity = id(message)
+            if identity not in candidates or message._no_save:
+                filtered.append(message)
+                continue
+            cloned = copy(message)
+            cloned._no_save = True
+            filtered.append(cloned)
+            if text := partial_messages.get(identity):
+                filtered.append(Message(role="assistant", content=text))
+        if streamed_text:
+            filtered.append(Message(role="assistant", content=streamed_text))
+        if "all_messages" in kwargs:
+            kwargs["all_messages"] = filtered
+        else:
+            args = (*args[:4], filtered, *args[5:])
+        if state.original_response is not None:
+            if "llm_response" in kwargs:
+                kwargs["llm_response"] = state.original_response
+            elif len(args) > 3:
+                args = (*args[:3], state.original_response, *args[4:])
+        try:
+            return await original(*args, **kwargs)
+        finally:
+            self._forget_history_state(state.token)
+
+    async def _exclude_saved_reply(self, state: HistoryRequestState) -> None:
+        async with state.delivery_lock:
+            try:
+                await self._exclude_saved_reply_locked(state)
+            except Exception as exc:
+                logger.warning(f"[Debounce] 被抢占答复的历史修正失败: {type(exc).__name__}")
+
+    async def _exclude_saved_reply_locked(self, state: HistoryRequestState) -> None:
+        writer = state.saved_writer
+        if writer is None or not state.superseded or state.delivered or not writer.turn_id:
+            return
+        from astrbot.core.db.conversation import ConversationConflictError
+        from astrbot.core.utils.event_id import new_event_id
+
+        store = writer.store
+        cursor = state.base_seq
+        limit = writer.head_seq + 1
+        replies = set()
+        delivered_ids = {reply.event_id for reply in state.native_replies.values() if reply.delivered}
+        remapped_ids = {
+            reply.event_id: reply.saved_event_id
+            for reply in state.native_replies.values() if reply.event_id and reply.saved_event_id
+        }
+        partial_ids = {
+            reply.saved_event_id or reply.event_id: "".join(reply.parts)
+            for reply in state.native_replies.values() if reply.event_id and not reply.delivered and reply.parts
+        }
+        streamed_text = "".join(state.streamed_parts)
+        while cursor < limit:
+            rows = await store.events(writer.cid, after_seq=cursor, before_seq=limit, event_type="message.appended")
+            if not rows:
+                break
+            for row in rows:
+                payload = row.payload or {}
+                message = payload.get("message") or {}
+                if (
+                    payload.get("turn_id") == writer.turn_id and message.get("role") == "assistant"
+                    and not message.get("tool_calls") and row.event_id not in delivered_ids
+                ):
+                    replies.add(row.event_id)
+            cursor = rows[-1].seq
+        replies.update(remapped_ids[identity] for identity in replies.intersection(remapped_ids))
+        append = getattr(store, "append_exact", store.append)
+        for attempt in range(3):
+            snapshot = await store.read(writer.cid)
+            if snapshot is None or state.delivered or state.saved_writer is not writer:
+                return
+            active_targets = [entry["id"] for entry in snapshot.entries if entry["id"] in replies]
+            if not active_targets:
+                break
+            target = active_targets[-1]
+            filtered = []
+            for entry in snapshot.entries:
+                if entry["id"] not in replies:
+                    filtered.append(entry)
+                else:
+                    partial = partial_ids.get(entry["id"]) or (streamed_text if entry["id"] == target else "")
+                    if partial:
+                        filtered.append({**entry, "message": {"role": "assistant", "content": partial}})
+            try:
+                await append(writer.cid, [{
+                    "type": "context.rebased", "event_id": new_event_id(),
+                    "payload": {"messages": filtered, "reason": "legacy_replace", "origin": "plugin"},
+                }], expected_leaf=snapshot.revision.leaf_event_id)
+            except ConversationConflictError:
+                if attempt == 2:
+                    raise
+                continue
+            break
+        self._forget_history_state(state.token)
+
+    def _forget_history_state(self, token: str) -> None:
+        state = self._history_states.get(token)
+        if state is not None and (state.stream_active or state.segment_task is not None):
+            state.history_settled = True
+            return
+        if state is not None:
+            self._history_states.pop(token, None)
+            cls = type(self)
+            cls._history_draining.discard(id(state))
+            cls._restore_idle_history_savers()
+            if not state.superseded:
+                self._restore_delivery_tracking(state)
+            if getattr(state.request, "_debounce_history_state", None) is state:
+                state.request._debounce_history_state = None
+            if not state.event.is_private_chat():
+                key = state.event.get_extra("_debounce_key")
+                if self.pending_llm_request_tokens.get(key) == token:
+                    self.pending_llm_request_tokens.pop(key, None)
+                    self.pending_llm_request_timestamps.pop(key, None)
+                    self.pending_llm_sessions.discard(key)
+        self._history_request_timestamps.pop(token, None)
+
+    def _mark_history_superseded(self, token: Optional[str]) -> None:
+        state = self._history_states.get(token)
+        if state is not None:
+            state.superseded = True
+
+    def _track_delivery(self, event: AstrMessageEvent, token: str) -> None:
+        if event.get_extra("_debounce_send_token") == token:
+            return
+        original_send = getattr(event, "send", None)
+        if not callable(original_send):
+            return
+        state = self._history_states[token]
+
+        async def tracked_send(*args, **kwargs):
+            chain = args[0] if args else kwargs.get("message")
+            kind = getattr(chain, "type", None)
+            onebot_stream = (
+                streaming_response_event is not None
+                and streaming_response_event.get() is event
+                and event.get_platform_name() == "aiocqhttp"
+            )
+            provenance = _onebot_stream_text.get() if onebot_stream else None
+            stream_text = provenance[1] if provenance is not None and provenance[0] is state else None
+            if event.get_extra("_debounce_send_token") != token or (
+                stream_text is None and kind in {"tool_call", "tool_call_result", "reasoning", "break"}
+            ):
+                return await original_send(*args, **kwargs)
+            get_result = getattr(event, "get_result", None)
+            parts = getattr(chain, "chain", ())
+            split_delivery = None
+            direct = False
+            if callable(get_result) and not onebot_stream:
+                output = get_result()
+                is_llm = getattr(output, "is_llm_result", None)
+                if output is None or not callable(is_llm) or not is_llm():
+                    return await original_send(*args, **kwargs)
+                segment = event.get_extra("_outputpro_direct_segment")
+                if event.get_extra("_outputpro_segment_delivery_result") is output:
+                    split_delivery = event.get_extra("_outputpro_segment_delivery")
+                    direct = segment is not None and segment[0] is output and any(
+                        part is item for part in parts for item in segment[1]
+                    )
+                if not direct and not any(
+                    part is item for part in parts for item in getattr(output, "chain", ())
+                ):
+                    return await original_send(*args, **kwargs)
+                if direct and state.segment_task is None:
+                    task = asyncio.current_task()
+                    if task is not None:
+                        state.segment_task = task
+
+                        def segment_finished(_):
+                            state.segment_task = None
+                            if state.history_settled:
+                                self._forget_history_state(token)
+
+                        task.add_done_callback(segment_finished)
+            receipt = None if onebot_stream else self._native_receipt(state)
+            async with state.delivery_lock:
+                if state.superseded:
+                    if receipt is not None:
+                        receipt.failed = True
+                    if onebot_stream:
+                        return None
+                    raise RuntimeError("防抖已拦截作废回复")
+                try:
+                    result = await original_send(*args, **kwargs)
+                except BaseException:
+                    if receipt is not None:
+                        receipt.failed = True
+                    if split_delivery is not None and not direct:
+                        state.split_tail_output = output
+                        state.split_tail_failed = True
+                    raise
+                if split_delivery is not None and not direct and state.split_tail_output is not output:
+                    state.split_tail_output = output
+                    state.split_tail_failed = False
+                if onebot_stream:
+                    state.stream_sent = True
+                if receipt is not None or onebot_stream or split_delivery is not None:
+                    text = "".join(part.text for part in parts if isinstance(part, Plain))
+                    if onebot_stream:
+                        text = stream_text.take_delivered_reply(text) if stream_text is not None else ""
+                    if text:
+                        if receipt is None or receipt is state.buffered_reply:
+                            state.streamed_parts.append(text)
+                        else:
+                            receipt.parts.append(text)
+                if receipt is not None:
+                    receipt.succeeded += 1
+                elif not onebot_stream and split_delivery is None and not state.native_replies:
+                    state.delivered = True
+                return result
+
+        state.send_original = original_send
+        state.send_wrapper = tracked_send
+        event.set_extra("_debounce_send_token", token)
+        event.send = tracked_send
+        stream = getattr(event, "send_streaming", None)
+        if callable(stream) and event.get_platform_name() == "aiocqhttp":
+            async def tracked_stream(generator, *args, **kwargs):
+                state.stream_active = True
+                source = OneBotStreamText()
+                scope = _onebot_stream_text.set((state, source))
+                try:
+                    async with aclosing(source.observe(generator)) as observed:
+                        result = await stream(observed, *args, **kwargs)
+                    if state.stream_sent and source.reply_seen and not state.superseded:
+                        state.delivered = True
+                    return result
+                finally:
+                    _onebot_stream_text.reset(scope)
+                    state.stream_active = False
+                    if state.history_settled or state.delivered:
+                        self._forget_history_state(token)
+
+            state.stream_original = stream
+            state.stream_wrapper = tracked_stream
+            event.send_streaming = tracked_stream
+
+        elif callable(stream) and event.get_platform_name() == "webchat":
+            if not self._install_webchat_receipt():
+                return
+
+            async def web_stream(*args, **kwargs):
+                state.stream_active = True
+                scope = _webchat_stream.set(state)
+                try:
+                    result = await stream(*args, **kwargs)
+                    if state.streamed_parts and not state.superseded:
+                        state.delivered = True
+                    return result
+                finally:
+                    _webchat_stream.reset(scope)
+                    state.stream_active = False
+                    if state.history_settled or state.delivered:
+                        self._forget_history_state(token)
+
+            state.stream_original = stream
+            state.stream_wrapper = web_stream
+            event.send_streaming = web_stream
+
+    @classmethod
+    def _install_webchat_receipt(cls) -> bool:
+        try:
+            from astrbot.core.platform.sources.webchat.webchat_event import webchat_queue_mgr
+        except ImportError:
+            return False
+        key = (webchat_queue_mgr, "put_back_queue")
+        if key in cls._history_originals:
+            return True
+        put = getattr(webchat_queue_mgr, "put_back_queue", None)
+        if not callable(put):
+            return False
+
+        @wraps(put)
+        async def tracked_put(request_id, data):
+            state = _webchat_stream.get()
+            if (not tracked_put._debounce_history_active or state is None or not state.stream_active
+                    or request_id != str(state.event.message_obj.message_id)
+                    or not isinstance(data, dict) or not data.get("streaming")
+                    or data.get("type") != "plain"
+                    or data.get("chain_type") in {"reasoning", "tool_call", "tool_call_result", "break"}):
+                return await put(request_id, data)
+            async with state.delivery_lock:
+                if state.superseded:
+                    return False
+                accepted = await put(request_id, data)
+                if accepted and isinstance(data.get("data"), str) and data["data"]:
+                    state.streamed_parts.append(data["data"])
+                return accepted
+
+        tracked_put._debounce_history_active = True
+        webchat_queue_mgr.put_back_queue = tracked_put
+        cls._history_originals[key] = (put, tracked_put)
+        return True
+
+    @staticmethod
+    def _restore_delivery_tracking(state: HistoryRequestState) -> None:
+        if state.send_wrapper is not None and state.event.send is state.send_wrapper:
+            state.event.send = state.send_original
+        if state.stream_wrapper is not None and state.event.send_streaming is state.stream_wrapper:
+            state.event.send_streaming = state.stream_original
+        if state.event.get_extra("_debounce_send_token") == state.token:
+            state.event.set_extra("_debounce_send_token", None)
+
     def _record_llm_request_token(
         self,
         event: AstrMessageEvent,
@@ -596,6 +1274,19 @@ class DebouncePlugin(Star):
         token = self._generate_llm_request_token(debounce_key, msg_id)
         event.set_extra("_debounce_request_token", token)
         event.set_extra("_debounce_key", debounce_key)
+        req._debounce_request_token = token
+        if not hasattr(self, "_history_states"):
+            self._history_states = {}
+            self._history_request_timestamps = {}
+        history_state = HistoryRequestState(token, event, req, owner_ref=ref(self))
+        self._history_states[token] = history_state
+        req._debounce_history_state = history_state
+        self._history_request_timestamps[token] = time.time()
+        buffer = self.buffers.get(debounce_key)
+        if buffer is not None and buffer.event is event:
+            history_state.buffer_prefix = (buffer, buffer.messages, len(buffer.messages))
+        self._install_history_patches()
+        self._track_delivery(event, token)
         self.pending_llm_request_tokens[debounce_key] = token
         self.pending_llm_request_timestamps[debounce_key] = time.time()
         self.pending_llm_sessions.add(debounce_key)
@@ -627,14 +1318,18 @@ class DebouncePlugin(Star):
 
     @staticmethod
     def _suppress_private_history(state: PrivateRequestState) -> None:
-        """让 AstrBot 在 Agent 收尾时跳过被抢占回合的历史保存。"""
-        if state.history_suppressed:
+        """仅为没有独立历史提交能力的旧入口保留回退。"""
+        if state.history_suppressed or (
+            getattr(state.request, "_debounce_history_state", None) is not None
+            and hasattr(state.request, "contexts")
+        ):
             return
         state.request.conversation = None
         state.history_suppressed = True
 
     def _mark_private_request_superseded(self, state: PrivateRequestState) -> None:
         """作废旧私聊请求；响应已生成时同时阻止其继续发送。"""
+        self._mark_history_superseded(state.token)
         if not state.superseded:
             state.superseded = True
             self.discard_llm_request_tokens.add(state.token)
@@ -706,6 +1401,22 @@ class DebouncePlugin(Star):
         self._attempt_private_agent_stop(state, event, retry=retry)
         return True
 
+    def _finish_presentation(self, event: AstrMessageEvent, visible_ids: tuple[str, ...]) -> None:
+        """普通输出在回合结束时结算，合并输出在整批回执到达后再结算。"""
+        token = event.get_extra("_debounce_request_token")
+        private_state = self._get_private_request_state(token)
+        if private_state is not None and private_state.event is event and private_state.superseded:
+            self._finalize_private_request(token, clear_buffer=False, reason="presentation_finished")
+            return
+        state = self._history_states.get(token)
+        if state is None or state.event is not event or state.superseded or not visible_ids:
+            return
+        if all(mid in state.native_replies and state.native_replies[mid].delivered for mid in visible_ids):
+            state.delivered = True
+            self._forget_history_state(token)
+            if private_state is not None and private_state.event is event:
+                self._finalize_private_request(token, clear_buffer=True, reason="presentation_finished")
+
     def _finalize_private_request(
         self,
         token: str,
@@ -739,6 +1450,10 @@ class DebouncePlugin(Star):
         resp: LLMResponse,
     ) -> None:
         """丢弃 LLM 响应：清空所有可能产生用户可见输出的字段"""
+        token = event.get_extra("_debounce_request_token")
+        history_state = getattr(self, "_history_states", {}).get(token)
+        if history_state is not None and history_state.original_response is None:
+            history_state.original_response = copy(resp)
         resp.completion_text = ""
         if resp.result_chain is not None:
             resp.result_chain.chain = []
@@ -780,7 +1495,11 @@ class DebouncePlugin(Star):
         if not self._is_private_hard_preempt_candidate(event):
             return
 
-        self._preempt_private_request(event)
+        old_token = self.pending_llm_request_tokens.get(debounce_key)
+        if self._preempt_private_request(event):
+            prior = getattr(self, "_history_states", {}).get(old_token)
+            if prior is not None:
+                await self._exclude_saved_reply(prior)
 
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
@@ -819,6 +1538,9 @@ class DebouncePlugin(Star):
             )
             return
 
+        # 宿主可能先订阅 turn.events()，再在独立任务中调用 on_llm_request。
+        self._install_history_patches()
+
         # 跳过伪造消息
         if msg_id in self.skip_debounce_msg_ids:
             # 不在这里移除，留到 on_llm_request 移除
@@ -834,8 +1556,9 @@ class DebouncePlugin(Star):
         if self.cancel_on_new_message:
             if debounce_key in self.waiting_msg_ids:
                 old_msg_id = self.waiting_msg_ids[debounce_key]
-                self.should_cancel_msg_ids.add(old_msg_id)
-                self.should_cancel_msg_timestamps[old_msg_id] = time.time()
+                marker = (debounce_key, old_msg_id)
+                self.should_cancel_msg_ids.add(marker)
+                self.should_cancel_msg_timestamps[marker] = time.time()
                 logger.debug(
                     f"[Debounce] 标记前一个等待中的消息应被取消: "
                     f"session={session_id}, key={debounce_key}, msg_id={old_msg_id}"
@@ -862,6 +1585,8 @@ class DebouncePlugin(Star):
         if debounce_key in self.pending_llm_request_tokens:
             old_token = self.pending_llm_request_tokens[debounce_key]
             if self.cancel_on_new_message:
+                self._mark_history_superseded(old_token)
+                prior = getattr(self, "_history_states", {}).get(old_token)
                 if is_private and self._is_private_hard_preempt_candidate(event):
                     # 早期消息处理器已做过首次尝试；此处仅在需要时补一次 stop。
                     state = self._get_private_request_state(old_token)
@@ -877,6 +1602,8 @@ class DebouncePlugin(Star):
                         f"session={session_id}, key={debounce_key}, old_token={old_token}, "
                         f"new_msg_id={msg_id}, new_sender_id={event.get_sender_id()}"
                     )
+                if prior is not None:
+                    await self._exclude_saved_reply(prior)
             else:
                 logger.debug(
                     f"[Debounce] cancel_on_new_message 已关闭，不丢弃旧LLM请求: "
@@ -929,9 +1656,10 @@ class DebouncePlugin(Star):
             del self.waiting_msg_ids[debounce_key]
 
         # 优先检查：如果这条消息被标记为应该取消，加入buffer后取消
-        if msg_id in self.should_cancel_msg_ids:
-            self.should_cancel_msg_ids.remove(msg_id)
-            self.should_cancel_msg_timestamps.pop(msg_id, None)
+        marker = (debounce_key, msg_id)
+        if marker in self.should_cancel_msg_ids:
+            self.should_cancel_msg_ids.remove(marker)
+            self.should_cancel_msg_timestamps.pop(marker, None)
             if not self._is_sentence_debounce_enabled():
                 logger.debug(
                     f"[Debounce] 句子完整性防抖已关闭，旧排队消息加入合并缓存并取消: "
@@ -1218,8 +1946,10 @@ class DebouncePlugin(Star):
                 self.buffers[debounce_key].clear()
                 logger.debug(f"[Debounce] LLM响应成功,清空buffer: {debounce_key}")
 
-        # 清除待处理标记(无论是否丢弃,这个LLM会话都已结束)
-        # 仅当 pending token 与当前 token 一致时才删除，避免旧响应误删新请求的 token
+        # 请求生成结束与事件投递完成是不同边界，群聊也要保留待发回执。
+        history_state = getattr(self, "_history_states", {}).get(token)
+        if history_state is not None and not history_state.superseded and not history_state.delivered:
+            return
         if debounce_key in self.pending_llm_request_tokens:
             if self.pending_llm_request_tokens[debounce_key] == token:
                 del self.pending_llm_request_tokens[debounce_key]
@@ -1327,11 +2057,39 @@ class DebouncePlugin(Star):
             return
 
         token = event.get_extra("_debounce_request_token")
+        history_state = getattr(self, "_history_states", {}).get(token)
+        if history_state is not None:
+            receipt = self._native_receipt(history_state)
+            output = event.get_result() if callable(getattr(event, "get_result", None)) else None
+            split_delivery = event.get_extra("_outputpro_segment_delivery")
+            split_output = event.get_extra("_outputpro_segment_delivery_result")
+            split = output is not None and split_output is output and isinstance(split_delivery, dict)
+            complete_split = (
+                split and history_state.split_tail_output is output
+                and not history_state.split_tail_failed
+                and split_delivery["attempted"] == split_delivery["succeeded"]
+                and split_delivery["failed"] == 0
+            )
+            if receipt is not None:
+                receipt.delivered = receipt.succeeded > 0 and not receipt.failed and (not split or complete_split)
+                if receipt.delivered and receipt is history_state.buffered_reply:
+                    for identity in history_state.buffered_ids:
+                        history_state.native_replies[identity].delivered = True
+                    history_state.streamed_parts.clear()
+            elif complete_split and len(history_state.native_replies) <= 1 and not history_state.superseded:
+                history_state.delivered = True
+            if history_state.delivered:
+                self._forget_history_state(token)
         state = self._get_private_request_state(token)
+        if state is not None:
+            state.phase = "sent"
+        presenting = _presented_reply.get()
+        if presenting is not None and presenting[0] is event:
+            if isinstance(presenting[1], tuple):
+                self._finish_presentation(event, presenting[1])
+            return
         if state is None:
             return
-
-        state.phase = "sent"
         self._finalize_private_request(
             token,
             clear_buffer=not state.superseded,
@@ -1363,6 +2121,11 @@ class DebouncePlugin(Star):
                     logger.debug(f"[防抖] 清理过期缓冲区: {debounce_key}")
 
             now = time.time()
+            cutoff = now - self.STALE_MARKER_TTL_SECONDS
+            for token, created_at in list(self._history_request_timestamps.items()):
+                if created_at < cutoff:
+                    self._forget_history_state(token)
+
             stale_pending_keys = [
                 debounce_key
                 for debounce_key, created_at in self.pending_llm_request_timestamps.items()
@@ -1413,6 +2176,23 @@ class DebouncePlugin(Star):
     async def terminate(self):
         """插件卸载时的清理"""
         self._terminating = True
+        for state in list(getattr(self, "_history_states", {}).values()):
+            if state.superseded and (
+                state.stream_active or state.segment_task is not None
+                or (state.runner_task is not None and not state.runner_task.done())
+            ):
+                type(self)._history_draining.add(id(state))
+                if state.runner_task is not None and not state.runner_task.done():
+                    state.runner_task.add_done_callback(
+                        lambda _, token=state.token: self._forget_history_state(token)
+                    )
+                elif state.runner_task is None:
+                    state.history_settled = True
+                continue
+            self._restore_delivery_tracking(state)
+            self._history_states.pop(state.token, None)
+            self._history_request_timestamps.pop(state.token, None)
+        self._restore_history_patches()
 
         # 卸载可能早于旧 Agent 的 on_agent_done；先阻止已作废请求反写历史。
         for state in self.private_request_states.values():

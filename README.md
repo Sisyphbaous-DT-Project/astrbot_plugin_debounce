@@ -269,7 +269,7 @@ LLM:  虽然今天很累，但还是要注意休息哦！
 | `on_waiting_llm_request` | session lock **之前** | 检测新消息到达；精确标记旧 LLM 请求 token 需丢弃；管理等待锁的消息队列 |
 | `on_llm_request` | session lock **之后** | 记录请求 token；启用 `sentence_debounce_enabled` 时执行 BERT 完整性判断并管理缓冲区 |
 | `on_llm_response` | LLM 响应返回后 | 高优先级清空作废响应，避免后续响应插件记录中断文本 |
-| `on_agent_done` / 低优先级响应回退 | Agent 完成后 | 再次清空中途被抢占的响应，并令核心跳过该回合的历史保存；旧版 AstrBot 使用响应末尾回退逻辑 |
+| `on_agent_done` / 低优先级响应回退 | Agent 完成后 | 再次清空作废的私聊响应；事件宿主的保存层按本轮和实际送达状态排除未展示回复，旧宿主保留响应末尾回退逻辑 |
 | `on_decorating_result` / `after_message_sent` | 其他输出插件处理后 / 最终发送后 | 在发送前再次拦截作废结果；流式已完成或工具已直发同一文本时就地收尾，其余正常结果在最终发送后释放状态和 buffer |
 
 ### Request Token 级丢弃
@@ -314,7 +314,7 @@ token = "{debounce_key}:{msg_id}:{seq}"
 
 - **`true`（默认）**：
   - 同一防抖 key 的新消息到达时，取消前一个正在等待 session lock 的消息，并将其合并到新消息的 buffer。
-  - 已正常唤醒的普通纯文字私聊会在 follow-up 前将旧请求标记为 discard，并在支持的 AstrBot 上请求停止旧 Agent；无唤醒前缀的私聊不会仅因本插件而截断旧回复。被抢占回合不会写入 AstrBot 对话历史。
+  - 已正常唤醒的普通纯文字私聊会在 follow-up 前将旧请求标记为 discard，并在支持的 AstrBot 上请求停止旧 Agent；无唤醒前缀的私聊不会仅因本插件而截断旧回复。被抢占且未展示的助手回复不会进入后续有效对话记忆；真实用户消息、已执行的工具调用与结果、已经发送的回复及原始事件日志都会保留。
   - 群聊里普通群友按发送者独立防抖，跨用户插话不会截断旧回复，也不会合并上下文；群聊不会使用全会话 stop，白名单用户不会参与这套逻辑。
   - 图片、语音、文件、引用、空文本、主动/定时/Live 事件不进入私聊硬抢占。斜杠命令不触发抢占，并会清空命令前缓存。
   - 平台 `event.send()` 已经开始或流式内容已经送出后无法撤回；非流式私聊会额外在发送前检查一次作废 token。
@@ -337,6 +337,7 @@ token = "{debounce_key}:{msg_id}:{seq}"
 | `pending_llm_sessions` | `Set[debounce_key]` | 记录正在处理 LLM 的防抖 key |
 | `pending_llm_request_tokens` | `Dict[debounce_key, token]` | 记录从 Agent 生成到最终发送仍活跃的最新请求 token |
 | `private_request_states` | `Dict[token, PrivateRequestState]` | 保存私聊请求的事件、请求、响应、阶段及抢占状态 |
+| `_history_states` | `Dict[token, HistoryRequestState]` | 绑定请求身份、初始用户锚、抢占及实际发送状态，仅排除未展示的助手回复 |
 | `discard_llm_request_tokens` | `Set[token]` | 需要丢弃响应的具体 token |
 | `monitor_tasks` | `Dict[debounce_key, Task]` | 超时监控任务 |
 | `skip_debounce_msg_ids` | `Set[msg_id]` | 跳过防抖的伪造消息 ID |
@@ -356,6 +357,14 @@ token = "{debounce_key}:{msg_id}:{seq}"
 白名单用户不是"每句话都强制唤醒机器人"，而是：当 AstrBot 已经判定需要回复（已进入 LLM 流程）时，防抖插件不再缓存、合并、阻止或清空该消息。
 
 ---
+
+## 1.1.2（2026-12-14）
+
+- 修复被防抖抢占、实际未展示的旧回复仍进入后续模型记忆的问题；现在仅将本轮未展示的 assistant 标记为不进入有效历史，用户消息、工具调用与结果以及原始事件仍保留。
+- 已发送回复保持原生历史；同一回合的不同回复分别记录送达，OneBot 11 流式、WebChat 流式或 OutputPro 分段被抢占时保留可确认送达的正文。WebChat 以宿主回应队列接收为准，思考展示不混入防抖补写的正文。
+- 事件宿主保存用户输入后，从待合并缓冲中移除该请求已提交的批次，避免下一轮提示重复包含旧输入。
+- 按 UMO 和发送者隔离请求；群聊和私聊在整轮可见回复确认送达后释放请求和历史引用，合并发送等整批回执。后台定期回收过期记录。
+- 卸载停止接收新请求，并让已抢占的在途发送和保存收尾。
 
 ## 🤝 贡献
 

@@ -211,6 +211,10 @@ async def test_early_preemption_prevents_astrbot_follow_up_capture(monkeypatch):
         def __init__(self):
             self.run_context = SimpleNamespace(context=SimpleNamespace(event=old_event))
             self.follow_up_called = False
+            self.stop_requested = False
+
+        def request_stop(self):
+            self.stop_requested = True
 
         def follow_up(self, message_text):
             self.follow_up_called = True
